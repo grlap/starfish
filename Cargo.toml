@@ -9,6 +9,7 @@ members = [
   "starfish-quic",
   "starfish-reactor",
   "starfish-storage",
+  "starfish-streaming",
   "starfish-tls",
 ]
 

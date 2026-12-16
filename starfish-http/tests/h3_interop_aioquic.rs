@@ -3,7 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,13 +17,6 @@ use starfish_quic::{QuicClientConfig, QuicServerConfig};
 use starfish_reactor::reactor::Reactor;
 
 const AIOQUIC_SPEC: &str = "aioquic==1.2.0";
-
-fn next_addr() -> SocketAddr {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    drop(socket);
-    addr
-}
 
 fn generate_self_signed_cert() -> Result<CertifiedKey, rcgen::Error> {
     let subject_alt_names = vec!["localhost".to_string()];
@@ -79,47 +72,56 @@ fn venv_python(venv_dir: &Path) -> PathBuf {
 }
 
 fn run_checked(mut command: Command, description: &str) -> io::Result<()> {
-    let status = command.status()?;
+    let program = PathBuf::from(command.get_program());
+    let status = command
+        .status()
+        .map_err(|err| io::Error::new(err.kind(), format!("{description} ({program:?}): {err}")))?;
     if status.success() {
         return Ok(());
     }
 
     Err(io::Error::other(format!(
-        "{description} failed with status {status}"
+        "{description} ({program:?}) failed with status {status}"
     )))
 }
 
-fn host_python() -> PathBuf {
-    std::env::var_os("STARFISH_AIOQUIC_BOOTSTRAP_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("python3"))
-}
-
-fn ensure_aioquic_python() -> io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("STARFISH_AIOQUIC_PYTHON") {
-        return Ok(PathBuf::from(path));
+fn host_python() -> io::Result<PathBuf> {
+    if let Some(path) = std::env::var_os("STARFISH_AIOQUIC_BOOTSTRAP_PYTHON") {
+        return Ok(path.into());
     }
-
-    let venv_dir = cached_aioquic_venv();
-    let python = venv_python(&venv_dir);
-
-    if python.exists() {
-        let status = Command::new(&python)
-            .args(["-c", "import aioquic"])
-            .status()?;
-        if status.success() {
-            return Ok(python);
+    let names = if cfg!(windows) {
+        ["python3.exe", "python.exe"]
+    } else {
+        ["python3", "python"]
+    };
+    let mut errors = Vec::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        for name in names {
+            let path = dir.join(name);
+            if path.is_file() {
+                let mut probe = Command::new(&path);
+                probe.args([
+                    "-c",
+                    "import ensurepip, sys, venv; sys.exit(sys.version_info.major != 3)",
+                ]);
+                match run_checked(probe, "probe bootstrap Python") {
+                    Ok(()) => return Ok(path),
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
         }
     }
+    Err(io::Error::new(io::ErrorKind::NotFound, format!(
+        "no usable Python 3 with venv and ensurepip on PATH; set STARFISH_AIOQUIC_BOOTSTRAP_PYTHON; probes: {errors:?}"
+    )))
+}
 
-    if let Some(parent) = venv_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
+fn bootstrap_venv(venv_dir: &Path) -> io::Result<PathBuf> {
+    let python = venv_python(venv_dir);
     run_checked(
         {
-            let mut cmd = Command::new(host_python());
-            cmd.arg("-m").arg("venv").arg(&venv_dir);
+            let mut cmd = Command::new(host_python()?);
+            cmd.arg("-m").arg("venv").arg(venv_dir);
             cmd
         },
         "create aioquic interop virtualenv",
@@ -143,52 +145,122 @@ fn ensure_aioquic_python() -> io::Result<PathBuf> {
         "install aioquic",
     )?;
 
+    if !aioquic_available(&python)? {
+        return Err(io::Error::other(format!(
+            "incomplete aioquic installation at {python:?}"
+        )));
+    }
     Ok(python)
 }
 
 fn aioquic_available(python: &Path) -> io::Result<bool> {
-    let status = Command::new(python)
-        .args(["-c", "import aioquic"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(status.success())
+    let output = Command::new(python)
+        .args(["-c", "from aioquic.asyncio import connect, serve; from aioquic.h3.connection import H3Connection"])
+        .output()?;
+    if !output.status.success() {
+        eprintln!(
+            "import aioquic with {python:?} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.status.success())
 }
 
-fn default_aioquic_python() -> Option<PathBuf> {
-    std::env::var_os("STARFISH_AIOQUIC_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let cached = venv_python(&cached_aioquic_venv());
-            cached.exists().then_some(cached)
-        })
+fn resolve_aioquic_python() -> io::Result<Option<PathBuf>> {
+    let bootstrap = std::env::var_os("STARFISH_AIOQUIC_BOOTSTRAP").is_some();
+    if let Some(path) = std::env::var_os("STARFISH_AIOQUIC_PYTHON") {
+        let python = PathBuf::from(path);
+        match aioquic_available(&python) {
+            Ok(true) => return Ok(Some(python)),
+            Ok(false) if !bootstrap => {
+                eprintln!("skipping aioquic HTTP/3 interop: {python:?} cannot import aioquic");
+                return Ok(None);
+            }
+            Ok(false) => {
+                return Err(io::Error::other(format!(
+                    "{python:?} cannot import aioquic"
+                )))
+            }
+            Err(err) => return Err(io::Error::new(err.kind(), format!("{python:?}: {err}"))),
+        }
+    }
+
+    let legacy = cached_aioquic_venv();
+    let parent = legacy.parent().expect("cache has a parent");
+    // nextest runs each test in its own process. Hold the cache lock through pip and validation.
+    let lock_path = parent.join("aioquic-interop.lock");
+    let mut cache_lock = if bootstrap {
+        fs::create_dir_all(parent)?;
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock()?;
+        Some(lock)
+    } else {
+        None
+    };
+    // Keep existing environments intact. Reserve a fresh sibling after a stale or partial cache.
+    for index in 0u64.. {
+        let dir = if index == 0 {
+            legacy.clone()
+        } else {
+            parent.join(format!(
+                "aioquic-interop-venv-{}-{index}",
+                std::env::consts::ARCH
+            ))
+        };
+        if bootstrap {
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    return bootstrap_venv(&dir)
+                        .inspect_err(|_| {
+                            if let Err(err) = fs::remove_dir_all(&dir) {
+                                eprintln!("failed to clean up new aioquic cache {dir:?}: {err}");
+                            }
+                        })
+                        .map(Some);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(io::Error::new(err.kind(), format!("{dir:?}: {err}"))),
+            }
+        } else if !dir.try_exists()? {
+            // The legacy cache may have been removed independently of its replacements.
+            if index == 0 {
+                continue;
+            }
+            break;
+        } else if cache_lock.is_none() {
+            cache_lock = match fs::File::open(&lock_path) {
+                Ok(lock) => {
+                    lock.lock_shared()?;
+                    Some(lock)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+        }
+        let python = venv_python(&dir);
+        match aioquic_available(&python) {
+            Ok(true) => return Ok(Some(python)),
+            Ok(false) => eprintln!("cached Python {python:?} cannot import aioquic"),
+            Err(err) => eprintln!("cannot use cached Python {python:?}: {err}"),
+        }
+    }
+    eprintln!("skipping aioquic HTTP/3 interop: set STARFISH_AIOQUIC_PYTHON or STARFISH_AIOQUIC_BOOTSTRAP=1");
+    Ok(None)
 }
 
 fn aioquic_python_or_skip() -> Option<PathBuf> {
-    if std::env::var_os("STARFISH_AIOQUIC_BOOTSTRAP").is_some() {
-        return Some(ensure_aioquic_python().unwrap_or_else(|err| {
-            panic!("failed to bootstrap aioquic interop environment: {err}")
-        }));
-    }
-
-    let Some(python) = default_aioquic_python() else {
-        eprintln!(
-            "skipping aioquic HTTP/3 interop test: set STARFISH_AIOQUIC_PYTHON or STARFISH_AIOQUIC_BOOTSTRAP=1"
-        );
-        return None;
-    };
-
-    match aioquic_available(&python) {
-        Ok(true) => Some(python),
-        Ok(false) => {
-            eprintln!(
-                "skipping aioquic HTTP/3 interop test: {:?} does not provide aioquic; set STARFISH_AIOQUIC_BOOTSTRAP=1 to bootstrap",
-                python
-            );
-            None
-        }
-        Err(err) => panic!("failed to validate aioquic Python at {:?}: {err}", python),
-    }
+    static PYTHON: OnceLock<io::Result<Option<PathBuf>>> = OnceLock::new();
+    PYTHON
+        .get_or_init(resolve_aioquic_python)
+        .as_ref()
+        .unwrap_or_else(|err| panic!("failed to select aioquic Python: {err}"))
+        .clone()
 }
 
 fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
@@ -258,11 +330,20 @@ fn write_server_key(certified: &CertifiedKey) -> io::Result<TempPath> {
     Ok(TempPath::new(path))
 }
 
-fn wait_for_file(path: &Path, timeout: Duration) -> io::Result<()> {
+fn wait_for_addr_file(path: &Path, timeout: Duration) -> io::Result<SocketAddr> {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if path.exists() {
-            return Ok(());
+        match fs::read_to_string(path) {
+            Ok(contents) => {
+                return contents.trim().parse().map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid bound address in {}: {err}", path.display()),
+                    )
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -292,18 +373,18 @@ fn h3_server_interops_with_aioquic_client() {
     let certified = generate_self_signed_cert().unwrap();
     let ca_cert = write_ca_cert(&certified).unwrap();
     let server_config = make_server_config(&certified);
-    let addr = next_addr();
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
     let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
 
     thread::spawn(move || {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut reactor = Reactor::new();
+        let reactor = Reactor::new();
         let server = reactor.spawn_with_result(async move {
-            let mut server = match H3Server::bind(addr, server_config).await {
+            let mut server = match H3Server::bind(bind_addr, server_config).await {
                 Ok(server) => {
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok(server.local_addr()));
                     server
                 }
                 Err(err) => {
@@ -353,11 +434,11 @@ fn h3_server_interops_with_aioquic_client() {
         let _ = result_tx.send(server.unwrap_result());
     });
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => {}
+    let addr = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(addr)) => addr,
         Ok(Err(err)) => panic!("server failed before interop client started: {err}"),
         Err(err) => panic!("timed out waiting for H3 server readiness: {err}"),
-    }
+    };
 
     let authority = format!("localhost:{}", addr.port());
     let output = Command::new(&python)
@@ -416,14 +497,13 @@ fn h3_client_interops_with_aioquic_server() {
     let server_cert = write_server_cert(&certified).unwrap();
     let server_key = write_server_key(&certified).unwrap();
     let client_config = make_client_config(&certified);
-    let addr = next_addr();
     let ready_file = TempPath::new(unique_temp_path("starfish-http3-aioquic-ready", ".txt"));
 
     let server = ChildProcess::new(
         Command::new(&python)
             .arg(interop_server_script_path())
             .args(["--host", "127.0.0.1"])
-            .args(["--port", &addr.port().to_string()])
+            .args(["--port", "0"])
             .args(["--cert", server_cert.as_path().to_str().unwrap()])
             .args(["--key", server_key.as_path().to_str().unwrap()])
             .args(["--ready-file", ready_file.as_path().to_str().unwrap()])
@@ -434,9 +514,9 @@ fn h3_client_interops_with_aioquic_server() {
             .unwrap(),
     );
 
-    wait_for_file(ready_file.as_path(), Duration::from_secs(10)).unwrap();
+    let addr = wait_for_addr_file(ready_file.as_path(), Duration::from_secs(10)).unwrap();
 
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let client = reactor.spawn_with_result(async move {
         let mut client = H3Client::connect(addr, "localhost", client_config)
             .await
@@ -445,6 +525,8 @@ fn h3_client_interops_with_aioquic_server() {
             .method(http::Method::POST)
             .uri(format!("https://localhost:{}/interop", addr.port()))
             .header("user-agent", "starfish-h3-interop")
+            .header("x-opaque", b"\xff\x80".as_slice())
+            .header("x-opaque", b"\xef\xbf\xbd".as_slice())
             .header("content-type", "text/plain")
             .body(b"ping-from-starfish".to_vec())
             .unwrap();
@@ -452,6 +534,15 @@ fn h3_client_interops_with_aioquic_server() {
         let response = client.send(request).await.map_err(|e| e.to_string())?;
         if response.status() != http::StatusCode::OK {
             return Err(format!("unexpected response status: {}", response.status()));
+        }
+        if response
+            .headers()
+            .get_all("x-opaque")
+            .iter()
+            .map(http::HeaderValue::as_bytes)
+            .ne([b"\xff\x80".as_slice(), b"\xef\xbf\xbd".as_slice()])
+        {
+            return Err("aioquic opaque field did not round-trip".into());
         }
         if response.body().as_slice() != b"aioquic-ok" {
             return Err(format!("unexpected response body: {:?}", response.body()));

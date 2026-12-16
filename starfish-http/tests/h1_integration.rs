@@ -2,6 +2,7 @@ use starfish_core::preemptive_synchronization::future_extension::FutureExtension
 use starfish_http::{HttpClient, HttpServer};
 use starfish_reactor::reactor::Reactor;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 fn next_addr() -> SocketAddr {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -11,13 +12,69 @@ fn next_addr() -> SocketAddr {
 }
 
 #[test]
+fn http1_server_times_out_silent_and_partially_sending_peers() {
+    use starfish_http::{h1::server::H1Server, HttpError};
+    use starfish_reactor::cooperative_io::tcp_listener::TcpListener;
+    use std::io::{ErrorKind, Write};
+
+    let reactor = Reactor::new();
+    let server = reactor.spawn_with_result(async {
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (prefix, idle) in [
+            ("", false),
+            ("GET / HTTP/1.1\r\nHo", false),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhi",
+                false,
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n",
+                false,
+            ),
+            ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", true),
+        ] {
+            let mut peer = std::net::TcpStream::connect_timeout(
+                &listener.local_addr().unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            peer.write_all(prefix.as_bytes()).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = H1Server::new(stream);
+            let limit = Some(Duration::from_millis(40));
+            conn.set_header_timeout(limit);
+            conn.set_body_timeout(limit);
+            conn.set_keep_alive_timeout(limit);
+            if idle {
+                conn.recv_request().await.unwrap().unwrap();
+                conn.send_response(http::Response::new(Vec::new()))
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                matches!(conn.recv_request().await,
+                Err(HttpError::Io(e)) if e.kind() == ErrorKind::TimedOut),
+                "{prefix:?}"
+            );
+            assert!(!conn.is_reusable());
+            assert!(conn.recv_request().await.unwrap().is_none());
+        }
+    });
+    reactor.run();
+    server.unwrap_result();
+}
+
+#[test]
 fn http1_client_and_server_roundtrip_over_single_connection() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
 
     let server = reactor.spawn_with_result(async move {
         let mut server = HttpServer::bind(addr).await.map_err(|e| e.to_string())?;
         let mut conn = server.accept().await.map_err(|e| e.to_string())?;
+        conn.set_header_timeout(Some(Duration::from_secs(5)));
+        conn.set_body_timeout(Some(Duration::from_secs(5)));
+        conn.set_keep_alive_timeout(Some(Duration::from_secs(5)));
 
         let Some(first_request) = conn.recv_request().await.map_err(|e| e.to_string())? else {
             return Err("missing first request".into());

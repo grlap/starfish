@@ -1,49 +1,93 @@
 //! Lock-free skip list with Harris-style logical deletion.
 //!
-//! Implements a concurrent sorted collection using a probabilistic skip list
-//! (32 levels, p=0.5). Supports insert, delete, update, and find with
-//! linearizable semantics; all presence decisions share ONE resolution
-//! (`SkipNode::is_visible` / `resolve_replacement` — see the protocol block
-//! below). Parameterized by `Guard` for memory reclamation.
+//! The bottom level determines membership. Up to 31 extra levels (p = 0.5)
+//! accelerate searches. A set's `SortedCollection::update` checks presence.
+//! Use `MapCollection::update` to change a stored value.
 //!
-//! Map mode — TWO backends, both epoch-safe:
-//! - `SkipList<MapEntry<K, V>>`: value-CAS `update` (single CAS on the entry's
-//!   value pointer) and claim-first `remove` (value tombstone = linearization
-//!   point) — update↔remove races serialize on the value pointer, never losing
-//!   an update. `get_ref` provides zero-copy guarded value reads. No
-//!   `UPDATE_MARK` on these lists.
-//! - `SkipList<Pair<K, V>>`: node-replacement `update` (forward splice via
-//!   `update_internal` — one CAS marks the old carrier `UPDATE_MARK` and
-//!   links its same-key replacement, so the key is never absent) with the value
-//!   INLINE in the node; update↔remove serialize on the carrier's level-0 next
-//!   pointer instead.
+//! Construction requires `G: Reclaims<T>`. Crossbeam's `EpochGuard` and
+//! `starfish_epoch::DomainGuard` require `T: Send + 'static`.
 //!
-//! Key invariants: sorted at every level (non-strict at routing levels while a
-//! deleted "zombie" awaits its physical phase); keys unique among unmarked nodes;
-//! marked nodes are physically unlinked before retirement; a node's tower is
-//! written only by its inserter, so the physical delete phase (full-tower mark +
-//! unlink + retire) runs only under tower quiescence, arbitrated by the
-//! `linked_height` RMW handshake. No operation ever waits on another thread's
-//! progress: insert fails fast on an unmarked duplicate (even one still linking
-//! its tower), delete returns at its level-0 mark, and all cleanup is helped.
+//! A comparison panic after an insertion, removal or replacement takes effect
+//! leaves that change in place. The map accounts for each membership change
+//! once. During unwind, the cleanup owner unlinks by address without comparing keys.
+//!
+//! # Concurrent changes to one key
+//!
+//! For maps, DELETE means `MapCollection::remove`. If `k` starts absent,
+//! a lookup before `insert(k, 1)` publishes can give `remove(&k) == None`
+//! or `update(k, 2) == false`. After publication either operation can
+//! act on the key immediately, even before INSERT returns. A second
+//! INSERT sees a duplicate while the first entry is live.
+//!
+//! # INSERT racing DELETE
+//!
+//! A publishes X at level 0 and starts linking upper levels. B removes X.
+//! A checks the level-0 mark before each upper link attempt, but B can
+//! mark X **after the check and before the link CAS**. B must allow for
+//! that last link. It need not wait for A.
+//!
+//! X's `linked_height` starts at zero. The level-0 mark winner (B or a
+//! helper) calls `fetch_or(DEL_PENDING)`. A's `PendingTower` calls
+//! `swap(height)` after the last possible link, even on early exit.
+//! These two `AcqRel` operations share one modification order. The second
+//! reads the first one's write and owns the remaining unlink and retirement.
+//!
+//! - Marker first. It reads zero and hands cleanup to A. A sees the flag.
+//! - Publisher first. It reads zero and the marker later sees the height.
+//!
+//! Neither side spins waiting for the other. DELETE may return `Some(1)`
+//! before INSERT returns `true`. The key stays absent unless reinserted.
+//!
+//! # UPDATE racing DELETE
+//!
+//! With value 1 initially present and no other writers, `update(k, 2)`
+//! and `remove(&k)` have two outcomes. If UPDATE takes effect first, it
+//! returns `true` and DELETE returns `Some(2)`. Otherwise DELETE returns
+//! `Some(1)` and UPDATE returns `false`. In both cases the key ends absent.
+//!
+//! - `SkipList<Pair<K, V>>` stores the value inline. UPDATE marks X's
+//!   level-0 link and publishes replacement Y in one CAS. A DELETE that
+//!   loses this CAS retries on the replacement. The key stays present
+//!   across the splice. A second UPDATE can likewise replace Y.
+//! - `SkipList<MapEntry<K, V>>` keeps X. UPDATE changes its non-null value
+//!   pointer by CAS. DELETE swaps the same pointer to null. Only the
+//!   claimer owns the removed value and count decrement. An INSERT that
+//!   finds the claimed entry can help mark X and retry with a fresh node.
+//!
+//! # An insert, a replacement and a removal can all succeed
+//!
+//! 1. A publishes X with value 1 and pauses with its tower unfinished.
+//! 2. U replaces X with Y holding 2. U signals X's builder A and starts
+//!    building Y's tower. Each node has its own `linked_height`.
+//! 3. B removes Y while U is still linking it. B signals U and returns `Some(2)`.
+//! 4. U stops linking and cleans up Y. A resumes and cleans up X.
+//!
+//! This example uses `Pair`. With `MapEntry` the update creates no second
+//! tower. In either map the insert counts once and the removal subtracts
+//! once. `len()` may lag while a publisher is paused.
+//!
+//! A pin protects the allocation, even after unlinking. A cached
+//! predecessor can still be stale. Cleanup rechecks its link and identifies
+//! the target by address because a new node can have the same key.
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::borrow::Borrow;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-use crate::data_structures::hash::map_collection::{MapCollection, MapCollectionInternal, MapNode};
+use crate::data_structures::hash::map_collection::{
+    MapCollection, MapCollectionInternal, MapNode, facade,
+};
 use crate::data_structures::map_entry::MapEntry;
 use crate::data_structures::pair::Pair;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
-use super::load_consume;
 use super::prefetch_read;
 
 use crate::data_structures::{
     CollectionNode, MarkedPtr, NodePosition, SortedCollection, SortedCollectionInternal,
 };
-use crate::guard::Guard;
+use crate::guard::{Guard, Reclaims};
 
 const MAX_LEVEL: usize = 32;
 
@@ -69,22 +113,19 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 //             │               │              │           │
 // Level 0:  HEAD ──────────► 10 ──────────► 20 ──────► 30 ──────────► 40 ──► NULL
 //
-// Marked Pointer: The mark bit on node.next[level] indicates the NODE is logically
-//                 deleted at that level. Marking happens bottom-up (level 0 first).
+// INVARIANTS
+// 1. Keys are sorted at every level. Only one live node per key is allowed,
+//    but marked predecessors and replacements can have the same key.
+// 2. HEAD is never marked or removed.
+// 3. Only the publisher writes unlinked upper slots. The level-0 mark winner
+//    starts the handoff. Either participant may own the physical phase.
+// 4. Traversals may bypass marked nodes. Only the handoff winner retires a
+//    node, after it becomes unreachable from HEAD at every level.
 //
-// INVARIANTS:
-// 1. List is always sorted by key (ascending) at all levels
-// 2. No duplicate keys allowed
-// 3. Marked nodes must be physically unlinked at ALL levels before Drop
-// 4. HEAD sentinel is never marked or removed
-// 5. Only the thread that marks level 0 "owns" the node and must unlink it
-//
-// =============================================================================
-// REMOVE OPERATION (Two-Phase Delete, Per-Level)
-// =============================================================================
-//
-// Phase 1: LOGICAL DELETE (mark node.next at each level, bottom-up)
-// Phase 2: PHYSICAL UNLINK (CAS pred.next from node to node.next, top-down)
+// REMOVE OPERATION
+// The logical step marks next[0] (MapEntry claims the value even earlier).
+// After linking stops, visit upper levels top-down. At each level freeze
+// the slot, then bypass the node. Finally unlink the marked base level.
 //
 // Normal Remove at Level 0 (no contention):
 // ─────────────────────────────────────────
@@ -100,59 +141,36 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 //                       node ──╳───► next  (unlinked)
 //
 // =============================================================================
-// CAS FAILURE CASES IN PHYSICAL UNLINK (same logic at each level)
+// RETRYING PHYSICAL UNLINK (unlink_at_level)
 // =============================================================================
 //
-// When CAS(pred.next[level], node, next) fails, we get actual = pred.next[level]
+// A cached pred is a hint. Inspect its link before using it. A marked slot
+// belongs to a deleted predecessor. Recover via preds[] or HEAD and retry,
+// even if the stale slot points past the target. A pin preserves lifetime,
+// but does not prove reachability.
 //
-// CASE 1: actual.as_ptr() == node (but CAS failed)
-// ─────────────────────────────────────────────────
-// Meaning: pred is marked (actual = node | MARK)
-// Solution: Retry with find_at_level to get fresh predecessor
+// From a clean predecessor, CAS an edge to the target over to its frozen
+// successor. Recheck the edge after a failed CAS. A direct edge to that
+// successor already proves the bypass, even for a same-key replacement.
+// Compare addresses only for this check. An unpublished slot can contain
+// an old address that must never be dereferenced.
 //
-// CASE 2: actual.as_ptr() != node AND actual.key >= node.key
-// ───────────────────────────────────────────────────────────
-// Meaning: node was already unlinked at this level by another thread
-// Solution: Break, move to next level
-//
-// CASE 3: actual.as_ptr() != node AND actual.key < node.key
-// ──────────────────────────────────────────────────────────
-// Meaning: A node was INSERTED between pred and node at this level
-//
-// Before:  pred ──────► node(20) ──╳───► next
-//
-// After:   pred ──────► X(15) ──────► node(20) ──╳───► next
-//                       ▲
-//                    actual (inserted node)
-//
-// actual.key (15) < node.key (20) → insert happened!
-// Solution: Retry with find_at_level to advance pred past inserted node
+// Otherwise, stop at the end, a sentinel or a strictly greater key. Walk
+// through equal keys because a reinserted node may precede the target on
+// an upper level. During unwind the identity-only walk avoids comparisons.
 //
 // =============================================================================
 // VISIBILITY & LINEARIZATION (one predicate, no waiting)
 // =============================================================================
 //
-// A node is a VISIBLE member iff its level-0 next pointer is unmarked (see
-// `SkipNode::is_visible`). The record exists from the moment the level-0
-// publishing CAS lands; the upper tower is a routing accelerator, never part of
-// presence. Every presence decision uses this one predicate: contains/find
-// (find_node_internal), exact-match find_from_internal, the iteration helpers,
-// insert's duplicate decision, and delete's eligibility. Ad-hoc per-site gates
-// produced non-linearizable histories (insert says "exists" while get says
-// "absent" — non-linearizable).
+// For a set or Pair map the live node has an unmarked level-0 next link.
+// Readers follow UPDATE links to the current carrier. A MapEntry map also
+// checks its value pointer, since a claim can precede the level-0 mark.
 //
-// Linearization points:
-//   - insert:  its successful level-0 publishing CAS. A physically-present
-//     UNMARKED duplicate — even one whose tower is still being linked — makes
-//     insert fail IMMEDIATELY ("exists"); reads agree it is present. A MARKED
-//     duplicate is helped out of the way (the re-traversal snips it) and the
-//     insert retries. Insert never waits on another thread's progress.
-//   - delete:  the level-0 DELETE mark (ownership CAS). It needs no
-//     reachability or publication precondition (the old reachability gate is gone
-//     entirely): level-0 slots are only ever CAS'd after the publishing CAS, so
-//     the mark cannot be erased, and delete returns at the mark. The PHYSICAL
-//     phase (upper-level marks, unlink, retirement) is decoupled — see below.
-//   - reads:   evaluation of the predicate on the candidate node.
+// A successful level-0 CAS publishes an insertion. Even an unfinished tower
+// blocks a duplicate. A level-0 DELETE mark removes a set or Pair entry.
+// MapEntry removal takes effect earlier, at the successful value claim.
+// These points determine the result, independently of response order.
 //
 // LOGICAL vs PHYSICAL DELETE — the linked_height handshake
 // ─────────────────────────────────────────────────────────────────────────────
@@ -164,7 +182,7 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 // RMWs on the SAME atomic (`linked_height`, AcqRel — its single modification
 // order is the arbiter; no fences needed):
 //
-//   inserter (after its linking loop, even if aborted): swap(height)
+//   inserter (after linking stops, including unwind):   swap(height)
 //   deleter  (after winning the level-0 mark):          fetch_or(DEL_PENDING)
 //
 //   swap returned DEL_PENDING set  → a delete landed mid-linking: the INSERTER
@@ -174,11 +192,11 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 //   fetch_or returned height       → tower already quiescent: the DELETER runs
 //                                    the physical phase itself.
 //
-// Exactly one of the two observes the other's RMW first, so the physical phase
-// — and the node's retirement (`physical_delete`) — runs exactly once. Neither
-// side ever waits: delete returns at its mark; insert returns after its swap
-// (plus the teardown it may have inherited). NO OPERATION ON THIS LIST EVER
-// SPINS ON ANOTHER THREAD'S PROGRESS.
+// The first RMW reads zero. The second sees the first one's write and owns
+// physical_delete. No load/check window can lose the notification. A height
+// here means the publisher is finished, not that all levels were linked.
+// The owner finishes cleanup before returning. The other thread need not
+// wait. If the publisher pauses, readers can still bypass the marked node.
 //
 // A level-0-marked node whose physical phase is still pending is a "zombie":
 // invisible to every read, snipped at level 0 by any traversal that meets it,
@@ -205,15 +223,14 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 // physical-delete machinery (`linked_height` handshake) verbatim. The value is
 // INLINE in the node — no pointer indirection on reads.
 //
-// History: the ORIGINAL node-replacement UPDATE here used lock-free HELPING
-// and was removed: that variant could not guarantee the old node was
-// unreachable before it was retired — a use-after-free under real EpochGuard
-// reclamation (reproduced with ASan). The restored design needs no helping FOR
-// the update itself (helping flows the other way: traversal snips preserve the
-// splice automatically, and a still-linking inserter inherits the teardown via
-// the handshake); unreachability-before-retire now rests on the same two
-// pillars as delete — tower quiescence (handshake) + the strictly-greater-key
-// unlink walk in `unlink_at_level` that tolerates equal-key zombie runs.
+// Two independent handoffs can overlap for Pair:
+//   A publishes X. U replaces X with Y before A finishes its tower.
+//   U sets DEL_PENDING on X. A will clean up X, preserving the X -> Y splice.
+//   B deletes Y before U finishes Y's tower and sets DEL_PENDING on Y.
+//   U finishes linking and cleans up Y. Each node is retired exactly once.
+// U arms PendingTower for Y immediately after the splice, before cleaning
+// up X. Replacement does not change size. The fresh insert counts once,
+// and only the winning remove decrements. Size settles after writers finish.
 //
 // =============================================================================
 // RECOVERY STRATEGY (using preds[level+1])
@@ -222,9 +239,9 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 // When traversing and encountering a marked predecessor, we use the predecessors
 // array from higher levels to recover, instead of restarting from HEAD.
 //
-// KEY INSIGHT: During find_position, we traverse top-down, recording predecessors
-// at each level. If preds[level] becomes invalid (marked), we can use preds[level+1]
-// which was valid at a higher level and thus is a safe starting point.
+// find_position records predecessors top-down. Every cached candidate
+// can become stale. Check both kinds of level-0 mark before reusing it,
+// then recheck the actual link at the level where the walk resumes.
 //
 // RECOVERY ALGORITHM (recover_pred):
 // ─────────────────────────────────────────────────────────────────────────────
@@ -268,25 +285,27 @@ type SkipNodePtr<T> = *mut SkipNode<T>;
 // SkipNode - Multi-level node with forward pointers
 // ============================================================================
 
-/// A skip list node with tower structure.
-///
-/// Uses flexible array member pattern for efficient memory layout:
-/// - Single allocation per node (no separate heap allocations for pointers)
-/// - Pointers are inline after the struct fields
-/// - Layout: [next[0..h]] where h = height
-///
-/// Each node has:
-/// - Key data (uninit for sentinel)
-/// - Forward pointers (next) at each level, with mark bits for deletion
-///
-/// height_flags layout: bits 0-5 = height (max 63), bit 7 = sentinel flag
-///
 /// `linked_height` flag bit: a delete won the level-0 mark while the tower was
 /// (possibly) still being linked. Set by the deleter's `fetch_or`; observed by
 /// the inserter's publication `swap`, which then runs the deferred physical
 /// delete phase. Distinct from any height value (`MAX_LEVEL = 32 < 0x40`).
 const DEL_PENDING: u8 = 0x40;
 
+/// A skip list node with tower structure.
+///
+/// Uses the flexible array member (FAM) pattern for a single heap allocation
+/// per node: the `SkipNode<T>` header occupies `[0..size_of::<Self>())`, and
+/// the `height` forward-pointer slots (`[next[0], ..., next[h - 1]]`) begin
+/// strictly at byte offset `size_of::<SkipNode<T>>()` (after any trailing
+/// header padding); see `SkipNode::layout_and_tower_offset` and `HeadNode`.
+/// Separating the header and atomic tower avoids overlapping `&SkipNode<T>`
+/// references with concurrent CAS operations on `next[0..h]`.
+///
+/// Each node has:
+/// - Key data (uninit for sentinel)
+/// - Forward pointers (next) at each level, with mark bits for deletion
+///
+/// `height_flags` layout: bits 0-5 = height (max 63), bit 7 = sentinel flag.
 #[repr(C)]
 pub struct SkipNode<T> {
     key: MaybeUninit<T>,
@@ -306,10 +325,17 @@ pub struct SkipNode<T> {
     /// regresses, unlike top-level reachability, which a concurrent delete
     /// transiently breaks (the gate that once made delete spuriously fail for a present key).
     linked_height: AtomicU8,
-    // Flexible array: pointers are allocated inline after this struct
-    // Layout: [next[0], next[1], ..., next[h-1]]
-    // Total: height pointers
-    pointers: [AtomicPtr<SkipNode<T>>; 0],
+    // Zero-sized alignment anchor ensuring:
+    // 1. `align_of::<SkipNode<T>>() >= align_of::<AtomicPtr<Self>>()` (>= 4 on
+    //    32-bit, >= 8 on 64-bit), so `MarkedPtr`'s 2 low tag bits are always 0.
+    // 2. `size_of::<SkipNode<T>>()` is always a multiple of
+    //    `align_of::<AtomicPtr<Self>>()`, so the flexible tower array
+    //    `[next[0], ..., next[h-1]]` placed at byte offset
+    //    `size_of::<SkipNode<T>>()` is always aligned and NEVER overlaps
+    //    `SkipNode<T>`'s trailing padding even when
+    //    `align_of::<T>() > align_of::<AtomicPtr<Self>>()` (e.g. `u128` or
+    //    `#[repr(align(64))]`).
+    _tower_align: [AtomicPtr<SkipNode<T>>; 0],
 }
 
 const SENTINEL_FLAG: u8 = 0x80;
@@ -317,47 +343,62 @@ const SENTINEL_FLAG: u8 = 0x80;
 /// Head sentinel node with fixed MAX_LEVEL tower, embedded inline in SkipList.
 ///
 /// Layout-compatible with SkipNode<T> when cast via pointer:
-/// same #[repr(C)] prefix (key, height_flags) followed by the pointer array.
-/// The only difference is the pointer array has a fixed size of MAX_LEVEL
-/// instead of being a flexible array member.
+/// `header: SkipNode<T>` occupies `[0..size_of::<SkipNode<T>>())`, and
+/// `pointers` starts at exact byte offset `size_of::<SkipNode<T>>()` (because
+/// `SkipNode<T>` is aligned to at least `align_of::<AtomicPtr<SkipNode<T>>>()`),
+/// matching [`SkipNode::layout_and_tower_offset`] for every `T` alignment.
 #[repr(C)]
 struct HeadNode<T> {
-    key: MaybeUninit<T>,
-    height_flags: u8,
-    linked_height: AtomicU8,
+    header: SkipNode<T>,
     pointers: [AtomicPtr<SkipNode<T>>; MAX_LEVEL],
 }
 
 impl<T> HeadNode<T> {
     fn new() -> Self {
-        HeadNode {
-            key: MaybeUninit::uninit(),
-            height_flags: MAX_LEVEL as u8 | SENTINEL_FLAG,
-            linked_height: AtomicU8::new(MAX_LEVEL as u8),
+        let head = HeadNode {
+            header: SkipNode {
+                key: MaybeUninit::uninit(),
+                height_flags: MAX_LEVEL as u8 | SENTINEL_FLAG,
+                linked_height: AtomicU8::new(MAX_LEVEL as u8),
+                _tower_align: [],
+            },
             pointers: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
-        }
+        };
+        debug_assert_eq!(
+            (&raw const head.pointers as usize) - (&raw const head as usize),
+            std::mem::size_of::<SkipNode<T>>(),
+            "HeadNode::pointers offset must match SkipNode flexible tower offset"
+        );
+        head
     }
 }
 
 impl<T> SkipNode<T> {
+    /// Calculate layout and tower byte offset for a node with given height.
+    #[inline]
+    fn layout_and_tower_offset(height: usize) -> (Layout, usize) {
+        let (layout, tower_offset) = Layout::new::<Self>()
+            .extend(Layout::array::<AtomicPtr<Self>>(height).unwrap())
+            .unwrap();
+        debug_assert_eq!(tower_offset, std::mem::size_of::<Self>());
+        (layout.pad_to_align(), tower_offset)
+    }
+
     /// Calculate layout for a node with given height
     fn get_layout(height: usize) -> Layout {
-        Layout::new::<Self>()
-            .extend(Layout::array::<AtomicPtr<Self>>(height).unwrap())
-            .unwrap()
-            .0
-            .pad_to_align()
+        Self::layout_and_tower_offset(height).0
     }
 
     /// Allocate and initialize a new node with a key
     fn alloc_with_key(key: T, height: usize) -> *mut Self {
-        // SAFETY: Layout is computed from the node struct + flexible array of `height`
-        // AtomicPtrs. `alloc` returns a valid, aligned, non-null pointer (or we abort
-        // via `handle_alloc_error`). We field-initialize via `addr_of_mut!` + `write`
-        // to avoid creating an intermediate reference to uninitialized memory, and
-        // zero-initialize the pointer array to null (valid for AtomicPtr).
+        // SAFETY: Layout is computed from the node header + flexible array of
+        // `height` AtomicPtrs starting at `size_of::<Self>()`. `alloc` returns
+        // a valid, aligned, non-null pointer (or we abort via `handle_alloc_error`).
+        // We field-initialize via `addr_of_mut!` + `write` to avoid creating an
+        // intermediate reference to uninitialized memory, and zero-initialize the
+        // pointer array to null (valid for AtomicPtr).
         unsafe {
-            let layout = Self::get_layout(height);
+            let (layout, tower_offset) = Self::layout_and_tower_offset(height);
             let ptr = alloc(layout) as *mut Self;
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
@@ -373,8 +414,9 @@ impl<T> SkipNode<T> {
             // inserter would claim it again via DEL_PENDING (double retire).
             ptr::addr_of_mut!((*ptr).linked_height).write(AtomicU8::new(0));
 
-            // Initialize all pointers to null
-            ptr::addr_of_mut!((*ptr).pointers)
+            // Initialize all tower pointers to null at `tower_offset == size_of::<Self>()`.
+            ptr.cast::<u8>()
+                .add(tower_offset)
                 .cast::<AtomicPtr<Self>>()
                 .write_bytes(0, height);
 
@@ -475,7 +517,9 @@ impl<T> SkipNode<T> {
     /// block at the top of this file).
     ///
     /// # Safety
-    /// `node` must be a valid, non-null, guard-protected node pointer.
+    /// `node` must satisfy [`Self::tower_slot`]'s contract for level `0` (live,
+    /// untagged, guard-protected or owned base pointer with whole-allocation or
+    /// `HeadNode` provenance).
     #[inline(always)]
     unsafe fn is_visible(node: *mut Self) -> bool {
         // SAFETY: caller guarantees `node` validity; we read one atomic tower slot
@@ -500,8 +544,10 @@ impl<T> SkipNode<T> {
     /// reads actually ask — "is the KEY present, and which node carries it?"
     ///
     /// # Safety
-    /// `node` must be a valid, non-null, guard-protected, non-sentinel node; the
-    /// guard pin must cover the whole call (chain nodes are kept alive by it).
+    /// `node` must be a non-sentinel node satisfying [`Self::tower_slot`]'s
+    /// contract for level `0` (live, untagged, guard-protected base pointer with
+    /// whole-allocation provenance); the guard pin must cover the whole call
+    /// (chain nodes are kept alive by it).
     unsafe fn resolve_replacement(mut node: *mut Self) -> Option<*mut Self> {
         loop {
             // SAFETY: `node` starts valid per contract; each hop target was
@@ -522,34 +568,56 @@ impl<T> SkipNode<T> {
     // Pointer access helpers
     // =========================================================================
 
-    /// Raw pointer to the AtomicPtr slot at `index` in the flexible tower array.
-    ///
-    /// Takes a RAW node pointer and derives the slot via `addr_of_mut!` — never
-    /// through `&SkipNode<T>`/`&self`. The tower lives PAST
-    /// `size_of::<SkipNode<T>>()` in the same allocation, so a reference to the node
-    /// has no provenance over it: any `&self`-based tower access is out-of-bounds of
-    /// the reference under Stacked/Tree Borrows (Miri-flagged UB), even where codegen
-    /// happens to be benign. ALL tower traffic must go through these raw accessors;
-    /// `&self` methods remain fine for in-struct fields (`key`, `height_flags`,
-    /// `linked_height`), which lie within the reference's extent.
+    /// Read node height from a raw pointer without creating a `&SkipNode<T>` reference.
     ///
     /// # Safety
-    /// - `node` must point to a live `alloc_with_key` allocation (or the inline
-    ///   `HeadNode`, which is layout-compatible with a MAX_LEVEL tower).
+    /// `node` must point to a live, initialized `SkipNode<T>` header (or `HeadNode<T>`).
+    #[inline(always)]
+    unsafe fn height_raw(node: *const Self) -> usize {
+        // SAFETY: caller guarantees `node` points to an initialized header.
+        unsafe { ((*ptr::addr_of!((*node).height_flags)) & !SENTINEL_FLAG) as usize }
+    }
+
+    /// Raw pointer to the AtomicPtr slot at `index` in the flexible tower array.
+    ///
+    /// Takes a RAW node pointer and offsets strictly to `size_of::<SkipNode<T>>()`
+    /// — never through `&SkipNode<T>`/`&self` and never into `SkipNode<T>`'s
+    /// trailing padding. Because the tower starts strictly past
+    /// `size_of::<SkipNode<T>>()` (for every `T` alignment, including `u128` and
+    /// over-aligned structs), `&SkipNode<T>` references used for in-struct fields
+    /// (`key`, `height_flags`, `linked_height`) never overlap concurrent atomic
+    /// writes to `next[0..height]`, while raw pointers preserve whole-allocation
+    /// (or `HeadNode`) provenance over the tower.
+    ///
+    /// # Safety
+    /// - `node` must be a non-null, untagged base pointer (zero low mark bits) to a
+    ///   live `alloc_with_key` allocation (or the inline `HeadNode`, which places
+    ///   `pointers` at exact offset `size_of::<SkipNode<T>>()`).
+    /// - `node` must retain provenance covering the entire allocation (or entire
+    ///   `HeadNode`, header plus all `height` tower slots) — never derived from a
+    ///   `&SkipNode<T>` header reference.
+    /// - `node`'s header (`height_flags`) and tower slots must be fully initialized,
+    ///   and any shared caller must already have synchronized with `node`'s
+    ///   publication (guard protection alone guarantees lifetime, not visibility
+    ///   of initialization).
     /// - `index < height(node)`.
     #[inline(always)]
     unsafe fn tower_slot(node: *mut Self, index: usize) -> *const AtomicPtr<SkipNode<T>> {
-        // SAFETY: caller guarantees `node` validity and `index < height`; the slot
-        // lies within the node's single allocation and was initialized by
-        // `alloc_with_key` / `HeadNode::new`. `addr_of_mut!` keeps the original
-        // (whole-allocation) provenance of `node`.
+        // SAFETY: caller guarantees `node` is an untagged base pointer with
+        // whole-allocation (or `HeadNode`) provenance and `index < height`; the
+        // slot lies at byte offset
+        // `size_of::<Self>() + index * size_of::<AtomicPtr<Self>>()` within the
+        // node's single allocation (or `HeadNode::pointers`) and was initialized
+        // by `alloc_with_key` / `HeadNode::new`. Byte offsetting from the raw
+        // pointer preserves `node`'s whole-allocation provenance.
         unsafe {
             debug_assert!(
-                index < (*node).height(),
+                index < Self::height_raw(node),
                 "level {index} >= height {}",
-                (*node).height()
+                Self::height_raw(node)
             );
-            ptr::addr_of_mut!((*node).pointers)
+            node.cast::<u8>()
+                .add(std::mem::size_of::<Self>())
                 .cast::<AtomicPtr<SkipNode<T>>>()
                 .add(index)
         }
@@ -560,20 +628,21 @@ impl<T> SkipNode<T> {
     // `tower_slot` for the provenance rationale.
     // =========================================================================
 
-    /// Load next pointer at level (consume ordering).
+    /// Load a published link, including a replacement in a marked slot.
     ///
-    /// Uses load_consume: Relaxed + compiler_fence on ARM (plain `ldr`),
-    /// Acquire on x86 (plain `mov` under TSO). Safe for pointer-chasing
-    /// traversals where data-dependency ordering suffices.
+    /// Acquire pairs with the publishing Release CAS before we read the
+    /// successor's immutable fields or forward the link through another CAS.
+    /// Pinning protects lifetime. It does not publish the node's contents.
     ///
     /// # Safety
-    /// `node` must be a valid, live (guard-protected or owned) node pointer with
-    /// `level < height(node)`.
+    /// `node` and `level` must satisfy [`Self::tower_slot`]'s contract (live,
+    /// untagged, guard-protected or owned base pointer with whole-allocation or
+    /// `HeadNode` provenance and `level < height(node)`).
     #[inline(always)]
     unsafe fn get_next(node: *mut Self, level: usize) -> *mut SkipNode<T> {
         // SAFETY: slot derived with whole-allocation provenance; a shared reference
         // to ONE in-bounds, initialized AtomicPtr is created only for the atomic op.
-        unsafe { load_consume(&*Self::tower_slot(node, level)) }
+        unsafe { (*Self::tower_slot(node, level)).load(Ordering::Acquire) }
     }
 
     /// Store next pointer at level (Relaxed ordering)
@@ -581,8 +650,9 @@ impl<T> SkipNode<T> {
     /// Safe because the CAS that publishes the node provides Release semantics.
     ///
     /// # Safety
-    /// Same as [`Self::get_next`]; additionally the store must not race readers in a
-    /// way the protocol forbids (only used on unpublished levels).
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]); additionally the store
+    /// must not race readers in a way the protocol forbids (only used on unpublished
+    /// levels).
     #[inline(always)]
     unsafe fn set_next_relaxed(node: *mut Self, level: usize, ptr: *mut SkipNode<T>) {
         // SAFETY: see `tower_slot`; in-bounds initialized AtomicPtr.
@@ -592,7 +662,7 @@ impl<T> SkipNode<T> {
     /// CAS next pointer at level (Release/Acquire ordering)
     ///
     /// # Safety
-    /// Same as [`Self::get_next`].
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]).
     #[inline(always)]
     unsafe fn cas_next(
         node: *mut Self,
@@ -619,7 +689,7 @@ impl<T> SkipNode<T> {
     /// Weak CAS next pointer at level (Release/Acquire ordering)
     ///
     /// # Safety
-    /// Same as [`Self::get_next`].
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]).
     #[inline(always)]
     unsafe fn cas_next_weak(
         node: *mut Self,
@@ -675,14 +745,6 @@ impl<K: Eq, V> MapNode<K, V> for SkipNode<Pair<K, V>> {
     fn value(&self) -> Option<&V> {
         Some(&CollectionNode::key(self).value)
     }
-
-    /// SkipNode uses flexible-array allocation — NOT Box.
-    unsafe fn dealloc_ptr(ptr: *mut Self) {
-        // SAFETY: Same preconditions as `CollectionNode::dealloc_ptr` — caller
-        // guarantees the pointer was allocated by `alloc_with_key`, node is unlinked,
-        // and key has not been moved out.
-        unsafe { Self::dealloc_node(ptr) }
-    }
 }
 
 impl<K: Eq, V> MapNode<K, V> for SkipNode<MapEntry<K, V>> {
@@ -694,21 +756,10 @@ impl<K: Eq, V> MapNode<K, V> for SkipNode<MapEntry<K, V>> {
     #[inline]
     fn value(&self) -> Option<&V> {
         // `None` for a claimed (tombstoned) entry — logically removed (see MapEntry).
-        let p = CollectionNode::key(self).value_ptr();
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: non-null observed above; callers hold a pinned guard (BUG-9 caller
-        // obligation), so a concurrently-replaced/claimed+retired value is kept alive
-        // for this borrow.
-        Some(unsafe { &*p })
-    }
-
-    /// SkipNode uses flexible-array allocation — NOT Box. Dropping the entry frees
-    /// its current value (see `MapEntry`'s `Drop`).
-    unsafe fn dealloc_ptr(ptr: *mut Self) {
-        // SAFETY: Same preconditions as `CollectionNode::dealloc_ptr`.
-        unsafe { Self::dealloc_node(ptr) }
+        let p = CollectionNode::key(self).value_ptr()?;
+        // SAFETY: `NonNull` guarantees non-null; callers hold a pinned guard, so a
+        // concurrently replaced/claimed+retired value is kept alive for this borrow.
+        Some(unsafe { p.as_ref() })
     }
 }
 
@@ -799,15 +850,15 @@ impl<T> SkipNodePosition<T> {
 
 /// A lock-free skip list with recovery using predecessors from higher levels.
 ///
-/// Structure:
-/// - Multi-level linked lists (levels 0 to MAX_LEVEL-1)
-/// - Each node has a tower of forward pointers
-/// - Uses marked pointers for lock-free deletion
+/// Construction requires `G: Reclaims<T>`. Both epoch guards require
+/// `T: Send + 'static`, including keys and values in either map backend.
+/// `DeferredGuard` drains retired nodes on list drop and permits local data.
 ///
-/// Recovery strategy:
-/// - When a predecessor becomes invalid, use preds[level+1] for recovery
-/// - This avoids restarting from HEAD while being memory-safe
-///
+/// An insertion can still be building upper levels when a concurrent
+/// update or removal succeeds. See the
+/// [module documentation](crate::data_structures::sorted::skip_list)
+/// for the handoff and example interleavings. A search can recover from
+/// a stale predecessor using higher-level predecessors or restart at HEAD.
 pub struct SkipList<T, G: Guard> {
     /// Head sentinel with fixed MAX_LEVEL tower, embedded inline to avoid
     /// one heap allocation and one pointer dereference per traversal.
@@ -817,49 +868,142 @@ pub struct SkipList<T, G: Guard> {
     /// Under-reading is safe (just starts higher), over-reading is impossible
     /// because we only ever increase it.
     current_height: AtomicUsize,
-    /// Shared guard instance for deferred destruction.
-    /// All deleted nodes are deferred to this guard and freed when it drops.
+    // All constructors require G: Reclaims<T>. The head's atomic links
+    // keep T invariant, so callers cannot shorten a stored lifetime.
     guard: G,
-    /// Element count for the MAP layers' O(1) `len_internal` ONLY — maintained at
-    /// the map linearization points (`MapEntry`: publish/claim; `Pair`: publish/
-    /// mark-win), NEVER on the shared set path: a counter there is a single
-    /// contended cache line that serializes otherwise-disjoint concurrent inserts
+    /// Element count for the MAP layers' O(1) `len_internal` ONLY. Accounting
+    /// follows publication/claim (MapEntry) or publication/mark (Pair) and can
+    /// lag membership. The shared set path avoids a counter because a single
+    /// contended cache line serializes otherwise-disjoint concurrent inserts
     /// (measured 4x anti-scaling at 32 threads). The set's `SortedCollection::len`
-    /// walks the list — O(n) by design. Relaxed ordering: may be transiently stale
-    /// under concurrent modification, eventually consistent.
-    size: AtomicUsize,
+    /// walks the list — O(n) by design.
+    ///
+    /// Signed (`AtomicIsize`) and clamped with `.max(0)` on read: a concurrent
+    /// `remove` can claim/mark a just-published node and run `fetch_sub(1)` before
+    /// the inserter executes `fetch_add(1)`, transiently taking the counter to `-1`
+    /// (which would wrap an `AtomicUsize` to `usize::MAX`). Relaxed ordering:
+    /// exact after all map writers complete their counter updates.
+    size: AtomicIsize,
+}
+
+/// Owns the inserter's half of the handshake from the level-zero CAS
+/// until the last possible tower write. Also covers a replacement while
+/// its updater is still cleaning up the old node.
+struct PendingTower<'a, T: Ord, G: Guard> {
+    list: &'a SkipList<T, G>,
+    node: SkipNodePtr<T>,
+    // Only a fresh map insertion changes membership.
+    counter: Option<&'a AtomicIsize>,
+    // Filled on normal completion only. On unwind, cleanup must use
+    // pointer identity from HEAD. Only retirement may enter guard code.
+    // A second panic during unwind (including in reclamation) aborts.
+    preds: Option<&'a [SkipNodePtr<T>; MAX_LEVEL]>,
+}
+
+impl<'a, T: Ord, G: Guard> PendingTower<'a, T, G> {
+    /// # Safety
+    /// The caller just published `node` at level zero, owns all upper
+    /// links and holds its pin until this guard drops. Create exactly once.
+    unsafe fn new(
+        list: &'a SkipList<T, G>,
+        node: SkipNodePtr<T>,
+        counter: Option<&'a AtomicIsize>,
+    ) -> Self {
+        Self {
+            list,
+            node,
+            counter,
+            preds: None,
+        }
+    }
+
+    /// # Safety
+    /// Non-null predecessors must come from the pinned insertion or
+    /// replacement search for this key. Stale predecessors are allowed.
+    unsafe fn link(mut self, preds: &'a mut [SkipNodePtr<T>; MAX_LEVEL]) {
+        // SAFETY: the publication pin covers the node and search path.
+        // A missing predecessor above the search height starts at HEAD.
+        unsafe {
+            let key = (*self.node).key();
+            for level in 1..(*self.node).height() {
+                let mut pred = preds[level];
+                if pred.is_null() {
+                    pred = self.list.head();
+                }
+                if !self
+                    .list
+                    .insert_at_level(level, &mut pred, self.node, key, preds)
+                {
+                    break;
+                }
+                preds[level] = pred;
+            }
+        }
+        self.preds = Some(preds);
+    }
+}
+
+impl<T: Ord, G: Guard> Drop for PendingTower<'_, T, G> {
+    fn drop(&mut self) {
+        // The level-zero CAS already committed the insertion. Account for
+        // it even when an upper-level comparison interrupted the loop.
+        if let Some(counter) = self.counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the publishing pin still protects the node. No further
+        // tower writes can follow. Release publishes all completed links,
+        // even for a partially built tower. Acquire observes the level-zero
+        // mark if the marker handed us cleanup via DEL_PENDING.
+        unsafe {
+            let height = (*self.node).height() as u8;
+            let prev = (*self.node).linked_height.swap(height, Ordering::AcqRel);
+            if prev & DEL_PENDING != 0 {
+                // A helper can mark a claimed MapEntry before the claimer
+                // decrements size. The claimer still owns that decrement.
+                self.list.physical_delete(self.node, self.preds);
+            }
+        }
+    }
 }
 
 impl<T, G: Guard> SkipList<T, G> {
     /// Get head sentinel as a SkipNode pointer.
     ///
-    /// Safe because HeadNode has the same #[repr(C)] prefix layout as SkipNode,
-    /// and the fixed-size pointer array occupies the same offset as SkipNode's
-    /// flexible array member.
+    /// Safe because `HeadNode<T>` is `#[repr(C)]` with `header: SkipNode<T>` at
+    /// offset 0 followed immediately by `pointers` at byte offset
+    /// `size_of::<SkipNode<T>>()`, matching `SkipNode::alloc_with_key`'s flexible
+    /// tower layout while preserving `UnsafeCell` provenance over `pointers`.
     #[inline(always)]
     fn head(&self) -> *mut SkipNode<T> {
-        &self.head_node as *const HeadNode<T> as *mut SkipNode<T>
+        (&raw const self.head_node).cast::<SkipNode<T>>().cast_mut()
+    }
+}
+
+impl<T: Ord, G: Reclaims<T>> SkipList<T, G> {
+    /// Create a new empty skip list
+    pub fn new() -> Self
+    where
+        G: Default,
+    {
+        Self::with_guard(G::default())
+    }
+
+    /// Create a new empty skip list using `guard` for memory reclamation.
+    ///
+    /// Use this when the guard carries per-instance context (e.g. a
+    /// domain-aware guard bound to a specific reclamation domain); every pin,
+    /// deferral, and guarded reference of this list goes through it.
+    pub fn with_guard(guard: G) -> Self {
+        SkipList {
+            head_node: HeadNode::new(),
+            current_height: AtomicUsize::new(1),
+            guard,
+            size: AtomicIsize::new(0),
+        }
     }
 }
 
 impl<T: Ord, G: Guard> SkipList<T, G> {
-    /// Create a new empty skip list
-    pub fn new() -> Self {
-        SkipList {
-            head_node: HeadNode::new(),
-            current_height: AtomicUsize::new(1),
-            guard: G::default(),
-            size: AtomicUsize::new(0),
-        }
-    }
-
-    /// Get the shared guard instance for this collection.
-    /// Used by SortedCollection trait methods for deferred destruction.
-    pub fn guard(&self) -> &G {
-        &self.guard
-    }
-
-    /// Generate a random height for a new node
     /// Generate random level using bit manipulation for efficiency.
     ///
     /// Instead of calling RNG multiple times in a loop, we generate a single
@@ -936,6 +1080,55 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         self.head()
     }
 
+    /// Recover a live predecessor at `level` AND return an unmarked `next[level]`
+    /// pointer loaded from it.
+    ///
+    /// Unlike `recover_pred` (whose callers loop and re-check `next[level]` on the
+    /// next iteration), traversal call sites (`snip_marked_node`,
+    /// `find_node_internal`, `find_position`) immediately inspect or stop on the
+    /// loaded successor. Validating that `pred.next[level]` is also unmarked
+    /// closes the race where `pred` is marked between checking `next[0]` and
+    /// reloading `next[level]`, so traversal never silently unmasks a dead
+    /// predecessor's frozen slot.
+    ///
+    /// Bounded to at most `MAX_LEVEL` steps, falling back to `HEAD` (never marked).
+    #[cold]
+    #[inline(never)]
+    unsafe fn recover_pred_and_next(
+        &self,
+        level: usize,
+        preds: &[SkipNodePtr<T>],
+    ) -> (SkipNodePtr<T>, SkipNodePtr<T>) {
+        let head = self.head();
+        for &pred in preds.iter().skip(level + 1) {
+            if pred.is_null() || std::ptr::eq(pred, head) {
+                break;
+            }
+
+            // SAFETY: `pred` comes from `preds` (guard-protected). Height is
+            // checked before accessing slot `level`.
+            unsafe {
+                if (*pred).height() > level {
+                    let pred_next_0 = SkipNode::get_next(pred, 0);
+                    if !MarkedPtr::new(pred_next_0).is_any_marked() {
+                        if level == 0 {
+                            return (pred, pred_next_0);
+                        }
+                        let pred_next = SkipNode::get_next(pred, level);
+                        if !MarkedPtr::new(pred_next).is_any_marked() {
+                            return (pred, pred_next);
+                        }
+                    }
+                }
+            }
+        }
+
+        // SAFETY: HEAD is embedded inline and never marked.
+        let head_next = unsafe { SkipNode::get_next(head, level) };
+        debug_assert!(!MarkedPtr::new(head_next).is_any_marked());
+        (head, head_next)
+    }
+
     /// Handle a marked node encountered during traversal.
     ///
     /// `next` is the raw (possibly marked) pointer loaded from `curr.next[level]`.
@@ -954,17 +1147,14 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     ) -> (SkipNodePtr<T>, SkipNodePtr<T>) {
         // SAFETY: Caller guarantees `pred` and `curr` are valid, non-null node
         // pointers protected by the memory reclamation guard. `level < pred.height()`
-        // is ensured by `recover_pred`'s height check. `cas_next` on pred is an atomic
-        // CAS on a valid AtomicPtr. On failure, `recover_pred` returns a valid predecessor.
+        // is ensured by `recover_pred_and_next`'s height check. `cas_next` on pred
+        // is an atomic CAS on a valid AtomicPtr. On failure, `recover_pred_and_next`
+        // returns a live predecessor and its unmarked next pointer at `level`.
         unsafe {
             let clean_next = MarkedPtr::unmask(next);
             match SkipNode::cas_next(pred, level, curr, clean_next) {
                 Ok(_) => (pred, clean_next),
-                Err(_) => {
-                    let new_pred = self.recover_pred(level, preds);
-                    let new_curr = MarkedPtr::new(SkipNode::get_next(new_pred, level)).as_ptr();
-                    (new_pred, new_curr)
-                }
+                Err(_) => self.recover_pred_and_next(level, preds),
             }
         }
     }
@@ -977,7 +1167,7 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     ///
     /// # Precondition
     ///
-    /// The caller **must** hold a pinned epoch guard (`G::pin()`) for the
+    /// The caller **must** hold a pinned epoch guard (a read guard from the collection's stored `guard`) for the
     /// duration of this call. Without it, concurrent reclamation may free
     /// nodes that this traversal is still reading.
     #[inline]
@@ -996,7 +1186,7 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     ///
     /// # Precondition
     ///
-    /// The caller **must** hold a pinned epoch guard (`G::pin()`).
+    /// The caller **must** hold a pinned epoch guard (a read guard from the collection's stored `guard`).
     pub(crate) fn find_node_internal<Q>(&self, key: &Q) -> Option<*mut SkipNode<T>>
     where
         T: Borrow<Q>,
@@ -1018,8 +1208,9 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
             curr = unsafe {
                 let pred_next = SkipNode::get_next(pred, level);
                 if MarkedPtr::new(pred_next).is_any_marked() {
-                    pred = self.recover_pred(level, &preds);
-                    MarkedPtr::new(SkipNode::get_next(pred, level)).as_ptr()
+                    let (new_pred, new_curr) = self.recover_pred_and_next(level, &preds);
+                    pred = new_pred;
+                    new_curr
                 } else {
                     pred_next
                 }
@@ -1196,17 +1387,22 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     /// - pred is marked (recover from level+1)
     /// - CAS failure with retry
     ///
-    /// If `replacement` is provided, use it instead of `node.next[level]`.
-    /// This is used for UPDATE at level 0 where replacement = new_node.
+    /// With no key bound the reader scans by pointer identity, potentially
+    /// to the end of the level. Neither CAS outcome may call user comparisons.
     ///
     /// Returns when node is unlinked at this level (or already was).
+    ///
+    /// # Safety
+    /// The caller pins the traversal and owns cleanup of the quiescent node.
+    /// `replacement_ptr` must be the untagged, frozen next of `node` at this
+    /// level. The initial predecessor and cached hints precede the target.
     unsafe fn unlink_at_level(
         &self,
         level: usize,
         pred: &mut SkipNodePtr<T>,
         node: SkipNodePtr<T>,
-        node_key: &T,
-        replacement: Option<SkipNodePtr<T>>,
+        replacement_ptr: SkipNodePtr<T>,
+        node_key: Option<&T>,
         preds: &[SkipNodePtr<T>],
     ) -> u8 {
         // SAFETY: Caller guarantees `pred`, `node`, and preds entries are valid,
@@ -1234,21 +1430,30 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                 }
 
                 if pred_next_ptr != node {
-                    // pred.next != node (CLEAN slot): either unlinked or a
-                    // concurrent insert happened. "Already unlinked" may only be
-                    // concluded at a STRICTLY greater key (or end/sentinel). An
-                    // EQUAL key is NOT proof: a deleted zombie awaiting its
+                    if pred_next_ptr.is_null() {
+                        return 2; // end of level — already unlinked
+                    }
+                    // A helper may have bypassed us before our first load.
+                    // From a clean predecessor the suffix must contain the
+                    // victim if it is still linked. Starting that suffix at
+                    // its frozen successor would then form a cycle. This also
+                    // covers an UPDATE replacement with the very same key.
+                    // Compare identities only: an unpublished upper slot can
+                    // hold an old address that we must never dereference.
+                    if pred_next_ptr == replacement_ptr {
+                        return 5;
+                    }
+                    // Without an identity match, stop at a sentinel or a
+                    // STRICTLY greater key. An EQUAL key is NOT proof:
+                    // a deleted zombie awaiting its
                     // deferred physical phase can coexist at routing levels with
                     // a re-inserted node of the same key, with `node` linked
                     // BEHIND it (pred -> new(k) -> zombie(k)). Advance THROUGH
                     // equal keys; the run is finite.
-                    if pred_next_ptr.is_null() {
-                        return 2; // end of level — already unlinked
-                    }
                     if (*pred_next_ptr).is_sentinel() {
                         return 3; // sentinel boundary — already unlinked
                     }
-                    if (*pred_next_ptr).key() > node_key {
+                    if node_key.is_some_and(|key| (*pred_next_ptr).key() > key) {
                         return 4; // strictly greater key — already unlinked
                     }
                     // Concurrent insert happened (or an equal-key run) — advance pred.
@@ -1275,12 +1480,6 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                 }
 
                 // pred.next == node on a CLEAN slot — unlink it.
-                // Compute replacement: use provided or compute from node.next[level]
-                let replacement_ptr = replacement.unwrap_or_else(|| {
-                    let node_next = SkipNode::get_next(node, level);
-                    MarkedPtr::unmask(node_next)
-                });
-
                 // Try to unlink: CAS pred.next from node to replacement
                 match SkipNode::cas_next(*pred, level, node, replacement_ptr) {
                     Ok(_) => return 1,
@@ -1304,7 +1503,7 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                         if (*actual_ptr).is_sentinel() {
                             return 8;
                         }
-                        if (*actual_ptr).key() > node_key {
+                        if node_key.is_some_and(|key| (*actual_ptr).key() > key) {
                             return 9;
                         }
                         // Same advance rule as above: never step onto a candidate
@@ -1380,25 +1579,29 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         }
 
         for level in (0..top).rev() {
-            // Try to use provided predecessor at this level for O(1) batch optimization
+            // Try to use provided predecessor at this level for O(1) batch optimization.
+            // Only adopt `hint_pred` if it is strictly ahead of `last_pred` (from
+            // higher levels): otherwise a distant or HEAD hint would reset `last_pred`
+            // backward and degrade O(log n) traversal to an O(n) level-0 scan.
             if let Some((hint_preds, valid_height)) = start_preds
                 && level < valid_height
             {
                 let hint_pred = hint_preds[level];
-                // SAFETY: `hint_pred` is non-null (checked) and comes from a
-                // prior `find_position` preds array, guard-protected. Height is
-                // checked before `get_next` to avoid out-of-bounds on the
-                // flexible array member. We only read atomic fields (next) and
-                // immutable key to validate it.
-                if !hint_pred.is_null() {
+                // SAFETY: `hint_pred` and `last_pred` are non-null, guard-protected
+                // nodes (from a prior `find_position` or HEAD). Height is checked
+                // before `get_next` to avoid out-of-bounds on the flexible array
+                // member. Sentinel checks guard every `key()` read.
+                if !hint_pred.is_null() && !std::ptr::eq(hint_pred, last_pred) {
                     unsafe {
-                        if (*hint_pred).height() > level {
-                            let hint_next = SkipNode::get_next(hint_pred, level);
-                            let is_marked = MarkedPtr::new(hint_next).is_any_marked();
-                            let key_ok =
-                                (*hint_pred).is_sentinel() || (*hint_pred).key().borrow() < key;
-                            if !is_marked && key_ok {
-                                last_pred = hint_pred;
+                        if !(*hint_pred).is_sentinel() && (*hint_pred).height() > level {
+                            let hint_key = (*hint_pred).key().borrow();
+                            let ahead_of_last = (*last_pred).is_sentinel()
+                                || hint_key > (*last_pred).key().borrow();
+                            if ahead_of_last && hint_key < key {
+                                let hint_next = SkipNode::get_next(hint_pred, level);
+                                if !MarkedPtr::new(hint_next).is_any_marked() {
+                                    last_pred = hint_pred;
+                                }
                             }
                         }
                     }
@@ -1423,8 +1626,9 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
             let mut curr = unsafe {
                 let pred_next = SkipNode::get_next(pred, level);
                 if MarkedPtr::new(pred_next).is_any_marked() {
-                    pred = self.recover_pred(level, preds);
-                    MarkedPtr::new(SkipNode::get_next(pred, level)).as_ptr()
+                    let (new_pred, new_curr) = self.recover_pred_and_next(level, preds);
+                    pred = new_pred;
+                    new_curr
                 } else {
                     pred_next
                 }
@@ -1498,9 +1702,24 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         self.insert_internal_with_height(key, self.random_level(), start_preds, out_preds)
     }
 
-    /// Internal insert implementation with specified height.
-    /// Used for sentinel nodes that need MAX_LEVEL height.
-    /// Also used by insert_internal with random height.
+    /// Set and sentinel inserts never contend on the map counter.
+    fn insert_internal_with_height(
+        &self,
+        key: T,
+        height: usize,
+        start_preds: Option<(&[SkipNodePtr<T>; MAX_LEVEL], usize)>,
+        out_preds: &mut [SkipNodePtr<T>; MAX_LEVEL],
+    ) -> (Result<*mut SkipNode<T>, T>, usize) {
+        self.insert_at_height(key, height, start_preds, out_preds, None)
+    }
+
+    fn insert_counted(&self, entry: T, height: usize) -> Result<SkipNodePtr<T>, T> {
+        let mut preds = [ptr::null_mut(); MAX_LEVEL];
+        self.insert_at_height(entry, height, None, &mut preds, Some(&self.size))
+            .0
+    }
+
+    /// Shared level-zero insertion with a caller-selected height.
     ///
     /// Returns `Ok(node)` on success (linearizes at the level-0 publishing CAS), or
     /// `Err(key)` when an UNMARKED node with an equal key is physically present at
@@ -1508,12 +1727,13 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     /// is handed back so the map layer can distinguish a live duplicate (genuine
     /// failure) from a claimed tombstone (help finish its delete, then retry).
     /// Marked duplicates never produce `Err`: the retry's traversal snips them.
-    fn insert_internal_with_height(
+    fn insert_at_height(
         &self,
         mut key: T,
         height: usize,
         start_preds: Option<(&[SkipNodePtr<T>; MAX_LEVEL], usize)>,
         out_preds: &mut [SkipNodePtr<T>; MAX_LEVEL],
+        counter: Option<&AtomicIsize>,
     ) -> (Result<*mut SkipNode<T>, T>, usize) {
         'retry: loop {
             // Find position at all levels, using start preds if available
@@ -1579,45 +1799,8 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                     continue 'retry;
                 }
 
-                let node_key = (*new_node).key();
-
-                for level in 1..height {
-                    let mut pred = out_preds[level];
-                    if !self.insert_at_level(level, &mut pred, new_node, node_key, out_preds) {
-                        break;
-                    }
-                    out_preds[level] = pred;
-                }
-
-                // TOWER-QUIESCENCE PUBLICATION (NOT the linearization point — the
-                // insert linearized at the level-0 CAS above). One swap, performed
-                // even when the linking loop broke early (a concurrent delete
-                // marked level 0 — the only reason insert_at_level returns false):
-                // "loop done" is exactly what the physical delete phase needs.
-                //
-                // Handshake (see the protocol block at the top of the file): a
-                // deleter that wins the level-0 mark does
-                // `fetch_or(DEL_PENDING)` on this same atomic. Its single
-                // modification order arbitrates: if our swap returns the flag, the
-                // delete landed mid-linking and its deferred PHYSICAL phase is
-                // ours — we are the one thread that knows this tower is now
-                // quiescent, so we help the delete to completion (mark uppers,
-                // unlink, retire). Otherwise the deleter read `height` and runs it
-                // itself. Exactly one side observes the other; nobody waits.
-                //
-                // AcqRel: Release publishes the tower-link CASes above to the
-                // physical-phase runner; Acquire (when we see DEL_PENDING) pairs
-                // with the deleter's fetch_or so we observe its level-0 mark.
-                let prev = (*new_node)
-                    .linked_height
-                    .swap(height as u8, Ordering::AcqRel);
-                if prev & DEL_PENDING != 0 {
-                    // The delete already linearized (mark + size decrement done);
-                    // inherit its physical phase. `out_preds` are this insert's
-                    // predecessors — possibly stale, which unlink_at_level /
-                    // recover_pred tolerate (null entries fall back to HEAD).
-                    self.physical_delete(new_node, out_preds);
-                }
+                // Arm the handoff before the first post-publication comparison.
+                PendingTower::new(self, new_node, counter).link(out_preds);
 
                 // Update current_height hint if this node is taller
                 let mut cur = self.current_height.load(Ordering::Relaxed);
@@ -1640,9 +1823,13 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
 
     /// Internal remove implementation.
     ///
+    /// Only a Pair map removal supplies `Some(&self.size)` as `pair_counter`.
+    /// It decrements only on winning the level-zero mark. Set callers pass
+    /// `None`. MapEntry counts at the value claim and bypasses this search.
+    ///
     /// # Precondition
     ///
-    /// The caller **must** hold a pinned epoch guard (`G::pin()`) for the
+    /// The caller **must** hold a pinned epoch guard (a read guard from the collection's stored `guard`) for the
     /// duration of this call. Without it, concurrent reclamation may free
     /// nodes that this traversal is still reading, and the CAS-based mark
     /// sequence may operate on a freed node.
@@ -1650,30 +1837,33 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         &self,
         key: &Q,
         start_preds: Option<(&[SkipNodePtr<T>; MAX_LEVEL], usize)>,
+        pair_counter: Option<&AtomicIsize>,
     ) -> Option<*mut SkipNode<T>>
     where
         T: Borrow<Q>,
         Q: Ord,
     {
         loop {
-            // Find the node using O(log n) traversal, with optional start preds
-            // SAFETY: find_position with max_height=MAX_LEVEL writes preds[level] and
-            // succs[level] for all levels 0..MAX_LEVEL-1. No uninitialized reads.
+            // Find the node using O(log n) traversal, with optional start preds.
+            // Pass max_height=1 so traversal starts at `current_height` instead of
+            // scanning empty upper levels up to MAX_LEVEL; `physical_delete` falls
+            // back to HEAD if a node's height transiently exceeds `current_height`.
             let mut preds: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
             let mut succs: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-            self.find_position(key, MAX_LEVEL, start_preds, &mut preds, &mut succs);
+            self.find_position(key, 1, start_preds, &mut preds, &mut succs);
 
             if succs[0].is_null() {
                 return None;
             }
 
-            // SAFETY: All `succs` and `preds` entries are guard-protected node pointers
-            // set by `find_position`. `succs[0]` is non-null (checked above). We read
-            // immutable fields (sentinel flag, key, height) and perform atomic CAS
-            // operations on next pointers. The guard held by the caller prevents
-            // reclamation of any traversed node during this operation.
+            // SAFETY: Non-null `succs` and `preds` entries are guard-protected node
+            // pointers set by `find_position` (`preds[top..]` and `succs[1..]` stay
+            // null under `max_height = 1`, and `physical_delete`/`recover_pred` fall
+            // back to HEAD). `succs[0]` is non-null (checked above). We read immutable
+            // fields (sentinel flag, key, height) and perform atomic CAS operations on
+            // next pointers while the caller's guard prevents reclamation.
             unsafe {
-                // Defensive check: skip deallocated nodes
+                // A sentinel carries no user key. The pin protects this node.
                 if (*succs[0]).is_sentinel() {
                     return None;
                 }
@@ -1693,9 +1883,9 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                 // fail a present key.
                 let node = SkipNode::resolve_replacement(succs[0])?;
 
-                if self.mark_and_unlink(node, &preds) {
+                if self.mark_and_unlink(node, Some(&preds), pair_counter) {
                     // Logical delete won (level-0 mark). Physical unlink + retirement
-                    // are handled internally by the claim winner — the caller must
+                    // are handled internally by the handshake winner — the caller must
                     // NOT retire the returned node; it is only an identity/result.
                     return Some(node);
                 }
@@ -1715,32 +1905,70 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         }
     }
 
-    /// LOGICAL delete: win the level-0 DELETE mark (the linearization point and
-    /// ownership CAS), then hand the PHYSICAL phase to exactly one runner via the
-    /// `linked_height` handshake (see the protocol block at the top of the file).
+    /// Check map membership under one pin. A false predicate must mean the
+    /// value has been irrevocably claimed, so this reader may help unlink it.
+    fn map_is_empty(&self, has_value: impl Fn(&T) -> bool) -> bool {
+        let _guard = self.guard.pin();
+        let head = self.head();
+        loop {
+            // SAFETY: HEAD is permanent and never marked. The pin protects
+            // each published first node and its successor through the retry.
+            unsafe {
+                let first = SkipNode::get_next(head, 0);
+                if first.is_null() {
+                    return true;
+                }
+                let next = MarkedPtr::new(SkipNode::get_next(first, 0));
+                if next.is_any_marked() {
+                    // The frozen link includes the replacement on UPDATE.
+                    // Only the handshake owner may retire the bypassed node.
+                    let _ = SkipNode::cas_next(head, 0, first, next.as_ptr());
+                } else if has_value((*first).key()) {
+                    // Pair is live at the unmarked read. For MapEntry a
+                    // non-null value also rules out an intervening claim.
+                    return false;
+                } else {
+                    // A paused claimer still owns the size change and value.
+                    // A smaller key can appear before us. Clean by identity
+                    // so a panicking comparator cannot strand our retirement.
+                    self.mark_and_unlink(first, None, None);
+                }
+            }
+            // Even a frozen null successor says nothing about new insertions
+            // ahead of this node. Only a fresh null HEAD link proves emptiness.
+        }
+    }
+
+    /// Win the level-0 DELETE mark and hand physical cleanup to one runner
+    /// via `linked_height`. The mark linearizes a set or Pair removal. A
+    /// MapEntry removal has already linearized at its value claim.
     ///
     /// Returns `true` iff this call won the level-0 mark — the delete succeeded.
-    /// Returns `false` if another thread marked level 0 first (their delete).
+    /// Returns `false` if another thread marked level 0 first.
+    ///
+    /// Pass `Some(&self.size)` as `pair_counter` only for a Pair map removal.
+    /// The mark winner decrements before keyed cleanup. Set operations,
+    /// MapEntry removers and helpers (including `is_empty`) pass `None`.
     ///
     /// Retirement is INTERNAL: `physical_delete` (run here when the tower is
     /// already quiescent, or by the node's inserter when the mark landed
     /// mid-linking) unlinks every level and retires the node through the guard.
-    /// Callers must NOT `defer_destroy` the node — see the `SortedCollection`
-    /// `delete`/`remove` overrides and the map paths.
+    /// Callers must NOT `defer_destroy` the node; the physical-phase winner is
+    /// the sole owner of retirement for both sorted and map operations.
     ///
-    /// This never waits: upper levels are not touched here at all, so there is no
-    /// dependency on the inserter's linking-loop progress (lock-freedom).
+    /// This never waits for a linking loop. If the tower is unfinished,
+    /// its inserter takes responsibility for the upper levels.
     ///
     /// # Safety
     /// - The caller must hold a pinned epoch guard.
     /// - `node` must be a valid, guard-protected, non-sentinel node pointer.
-    /// - `preds` must be a predecessor array from a `find_position` for `node`'s
-    ///   key (staleness is tolerated; entries above the traversed range may be
-    ///   null — `recover_pred` falls back to HEAD).
+    /// - `Some(preds)` must come from a search for this key (stale and null
+    ///   entries are allowed). `None` starts at HEAD without comparing keys.
     unsafe fn mark_and_unlink(
         &self,
         node: SkipNodePtr<T>,
-        preds: &[SkipNodePtr<T>; MAX_LEVEL],
+        preds: Option<&[SkipNodePtr<T>; MAX_LEVEL]>,
+        pair_counter: Option<&AtomicIsize>,
     ) -> bool {
         // SAFETY: per this function's contract, `node` and `preds` entries are valid,
         // guard-protected pointers. All dereferences read atomic next pointers and
@@ -1770,18 +1998,19 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                 return false;
             }
 
-            // NOTE: `size` is deliberately NOT maintained here (see insert_internal):
-            // the mark winner may be a remover, an insert-helper finishing a claimed
-            // tombstone, or a set-API delete — map layers count at their OWN
-            // linearization points (MapEntry: the value claim; Pair: the mark-win
-            // result), so counting here would double-count map removals.
+            // Only Pair counts at the mark. Pay before physical cleanup
+            // can compare keys and unwind. MapEntry counts at the value
+            // claim, so its helpers and set deletions pass no counter.
+            if let Some(counter) = pair_counter {
+                counter.fetch_sub(1, Ordering::Relaxed);
+            }
 
             // HANDSHAKE: arbitrate the physical phase on `linked_height`'s
             // modification order. Reading `height` proves the inserter's linking
             // loop is done (tower quiescent) — we run the teardown. Reading less
             // means the inserter is still linking: its publication `swap` will
             // return our DEL_PENDING flag and IT runs the teardown. Either way
-            // exactly one runner, and we return at the mark without waiting.
+            // exactly one runner, with no waiting for the other thread.
             //
             // AcqRel: Acquire (when we read `height`) pairs with the inserter's
             // swap-Release so the teardown sees every tower link; Release makes
@@ -1797,27 +2026,125 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
         }
     }
 
-    /// PHYSICAL delete phase: mark every upper level (top-down), unlink the node
-    /// at every level, and retire it through the guard. Runs EXACTLY ONCE per
-    /// deleted node — by the winner of the `linked_height` handshake: the deleter
+    /// Splice `new_node` onto `curr` (or the live tail of its UPDATE replacement
+    /// chain) at level 0.
+    ///
+    /// On success returns `Some((replaced_curr, published_node, height))` — where
+    /// `published_node` equals the input `new_node` whenever every hop in the
+    /// replacement chain preserves `height` (no reallocation). On losing to
+    /// `DELETE_MARK`, frees `new_node` before dropping its value and returns `None`.
+    ///
+    /// # Safety
+    /// - The caller must hold a pinned epoch guard.
+    /// - `curr` must be a valid, guard-protected, non-sentinel node pointer.
+    /// - `new_node` must be an unpublished node allocated with `height` matching `(*curr).height()`.
+    #[inline]
+    unsafe fn splice_replacement(
+        mut curr: SkipNodePtr<T>,
+        mut new_node: SkipNodePtr<T>,
+        mut height: usize,
+    ) -> Option<(SkipNodePtr<T>, SkipNodePtr<T>, usize)> {
+        // SAFETY: per contract, `curr` and every published replacement hop are
+        // guard-protected; `new_node` is exclusively owned until the Release CAS
+        // publishes it.
+        unsafe {
+            let mut next = SkipNode::get_next(curr, 0);
+            loop {
+                let next_marked = MarkedPtr::new(next);
+                if next_marked.is_delete_marked() {
+                    // Deleted under us: this update linearizes after that
+                    // delete and fails (reads agree the key is absent).
+                    // Free the node allocation before dropping `val` so a
+                    // panicking `T::drop` cannot leak `new_node`.
+                    let val = (*new_node).take_value_unlinked();
+                    SkipNode::dealloc_node_no_drop(new_node);
+                    drop(val);
+                    return None;
+                }
+                if next_marked.is_update_marked() {
+                    // Replaced under us: follow the winner's replacement
+                    // (`as_ptr()`) and retry the splice CAS with the same
+                    // `new_node` (lock-free: the winning update completed its
+                    // splice).
+                    curr = next_marked.as_ptr();
+                    debug_assert!(!curr.is_null());
+                    let repl_height = (*curr).height();
+                    if repl_height != height {
+                        // Defensive fallback (all updates preserve height).
+                        let val = (*new_node).take_value_unlinked();
+                        SkipNode::dealloc_node_no_drop(new_node);
+                        height = repl_height;
+                        new_node = SkipNode::alloc_with_key(val, height);
+                    }
+                    next = SkipNode::get_next(curr, 0);
+                    continue;
+                }
+                // Unpublished: plain store; the CAS publishes with Release.
+                SkipNode::set_next_relaxed(new_node, 0, next);
+                let marked_new = MarkedPtr::new(new_node).with_update_mark(true);
+                match SkipNode::cas_next_weak(curr, 0, next, marked_new.as_raw()) {
+                    Ok(_) => return Some((curr, new_node, height)),
+                    Err(actual) => {
+                        // `cas_next_weak` uses Acquire on failure, synchronizing
+                        // with a winning splice's Release store.
+                        next = actual;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Physical delete phase: mark every upper level (top-down), unlink the node
+    /// at every level, and retire it through the guard. The sole owner of
+    /// retirement is the winner of the `linked_height` handshake: the deleter
     /// whose `fetch_or` read `height`, or the inserter whose publication `swap`
     /// read `DEL_PENDING` (a delete landed while it was still linking).
     ///
     /// # Safety
     /// - The caller must hold a pinned epoch guard.
-    /// - `node` must be level-0 DELETE-marked (logical delete linearized) and its
+    /// - `node` must be level-0 DELETE- or UPDATE-marked and its
     ///   tower QUIESCENT: the caller won the `linked_height` handshake, proving no
     ///   insert CAS or plain tower store for this node is or will be in flight.
     ///   That is what makes marking + unlinking every level UAF-free under real
     ///   reclamation — no late re-link of a retired node, no mark erased by
     ///   `set_next_relaxed`.
     /// - `preds` as in [`Self::mark_and_unlink`] (stale/null entries tolerated).
-    unsafe fn physical_delete(&self, node: SkipNodePtr<T>, preds: &[SkipNodePtr<T>; MAX_LEVEL]) {
+    unsafe fn physical_delete(
+        &self,
+        node: SkipNodePtr<T>,
+        preds: Option<&[SkipNodePtr<T>; MAX_LEVEL]>,
+    ) {
+        // A missing level (e.g. after an interrupted insertion) or a stale
+        // predecessor can invoke Ord even after we own retirement. If that
+        // comparison unwinds, finish by identity under the original pin.
+        // Avoid user code until defer_destroy. During unwind a panic in a
+        // reclamation callback or the reachability canary aborts the process.
+        struct UnlinkOnUnwind<'a, T: Ord, G: Guard>(&'a SkipList<T, G>, SkipNodePtr<T>);
+        impl<T: Ord, G: Guard> Drop for UnlinkOnUnwind<'_, T, G> {
+            fn drop(&mut self) {
+                // SAFETY: no retirement has run. Frozen slots stay frozen,
+                // and already unlinked levels are safe to visit again. None
+                // disables both key comparisons and this fallback.
+                unsafe { self.0.physical_delete(self.1, None) }
+            }
+        }
+        let fallback = preds.map(|_| UnlinkOnUnwind(self, node));
         // SAFETY: per contract — valid guard-protected pointers; atomic ops on
         // live nodes; quiescent tower makes the full sweep sound.
         unsafe {
             let height = (*node).height();
-            let node_key = (*node).key();
+            // Both paths check frozen successor identity. Only callers
+            // with a search path can also use the greater-key shortcut.
+            // The empty cache also makes recover_pred restart at HEAD.
+            let node_key = preds.map(|_| (*node).key());
+            let preds = preds.map_or(&[][..], |path| path.as_slice());
+            let start = |level: usize| {
+                preds
+                    .get(level)
+                    .copied()
+                    .filter(|p| !p.is_null())
+                    .unwrap_or_else(|| self.head())
+            };
             #[cfg(debug_assertions)]
             let mut unlink_reasons = [0u8; MAX_LEVEL];
 
@@ -1825,24 +2152,23 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
             // then unlink. Concurrent traversals may help unlink any level once
             // it is marked; unlink_at_level tolerates "already unlinked".
             for level in (1..height).rev() {
-                loop {
+                let successor = loop {
                     let next = SkipNode::get_next(node, level);
                     let next_marked = MarkedPtr::new(next);
 
                     if next_marked.is_any_marked() {
-                        // Already marked (traversal-side help) - skip
-                        break;
+                        break next_marked.as_ptr();
                     }
 
                     let marked = next_marked.with_mark(true);
                     if SkipNode::cas_next_weak(node, level, next, marked.as_raw()).is_ok() {
-                        break;
+                        break next;
                     }
                     // CAS failed, retry
-                }
+                };
 
-                let mut pred = preds[level];
-                let _r = self.unlink_at_level(level, &mut pred, node, node_key, None, preds);
+                let mut pred = start(level);
+                let _r = self.unlink_at_level(level, &mut pred, node, successor, node_key, preds);
                 #[cfg(debug_assertions)]
                 {
                     unlink_reasons[level] = _r;
@@ -1850,8 +2176,12 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
             }
 
             // Level 0 (already marked by the logical phase).
-            let mut pred = preds[0];
-            let _r0 = self.unlink_at_level(0, &mut pred, node, node_key, None, preds);
+            let successor = MarkedPtr::unmask(SkipNode::get_next(node, 0));
+            let mut pred = start(0);
+            let _r0 = self.unlink_at_level(0, &mut pred, node, successor, node_key, preds);
+            // No more comparisons. Never retry a canary failure or a
+            // retirement whose callback might already have taken ownership.
+            std::mem::forget(fallback);
             #[cfg(debug_assertions)]
             {
                 unlink_reasons[0] = _r0;
@@ -1914,7 +2244,7 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
                              key {} node.key, edge marked@level: {} (UPD: {}, DEL: {}), \
                              holder level-0 marked: {} (UPD: {}, DEL: {}), holder linked_height: \
                              {:#x}, holder height: {}, hops from head: {}, IN-EDGES at level: {}, \
-                             unlink reason@level: {} (1=cas 2=null 3=sent 4=keygt 6=repl 7=enull 8=esent 9=ekeygt)",
+                             unlink reason@level: {} (1=cas 2=null 3=sent 4=keygt 5=successor 6=repl 7=enull 8=esent 9=ekeygt)",
                             node,
                             (*node).height(),
                             level,
@@ -1944,7 +2274,7 @@ impl<T: Ord, G: Guard> SkipList<T, G> {
     }
 }
 
-impl<T: Ord, G: Guard> Default for SkipList<T, G> {
+impl<T: Ord, G: Reclaims<T> + Default> Default for SkipList<T, G> {
     fn default() -> Self {
         Self::new()
     }
@@ -2026,7 +2356,7 @@ impl<T: Ord, G: Guard> SortedCollectionInternal<T> for SkipList<T, G> {
         key: &T,
     ) -> Option<Self::NodePosition> {
         let start_preds = position.map(|pos| pos.preds());
-        self.remove_internal(key, start_preds)
+        self.remove_internal(key, start_preds, None)
             .map(|node| SkipNodePosition::from_node(node))
     }
 
@@ -2037,10 +2367,11 @@ impl<T: Ord, G: Guard> SortedCollectionInternal<T> for SkipList<T, G> {
         is_match: bool,
     ) -> Option<Self::NodePosition> {
         let start_preds = position.map(|pos| pos.preds());
-        // SAFETY: find_position with max_height=MAX_LEVEL writes all entries.
+        // SAFETY: find_position writes preds at all traversed levels (0..top-1)
+        // and succs[0] (since max_height=1); `valid_height = top` bounds reuse.
         let mut preds: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
         let mut succs: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-        let top = self.find_position(key, MAX_LEVEL, start_preds, &mut preds, &mut succs);
+        let top = self.find_position(key, 1, start_preds, &mut preds, &mut succs);
 
         if is_match {
             // Exact match required
@@ -2049,7 +2380,7 @@ impl<T: Ord, G: Guard> SortedCollectionInternal<T> for SkipList<T, G> {
                 // during guard-protected traversal. Reading sentinel flag and key are
                 // safe on a valid, non-reclaimed node.
                 unsafe {
-                    // Defensive check: skip deallocated nodes
+                    // A sentinel carries no user key. The pin protects this node.
                     if (*succs[0]).is_sentinel() {
                         return None;
                     }
@@ -2192,128 +2523,67 @@ impl<T: Ord, G: Guard> SortedCollectionInternal<T> for SkipList<T, G> {
         new_value: T,
     ) -> Option<Self::NodePosition> {
         let start_preds = position.map(|pos| pos.preds());
-        let mut value = new_value;
-        loop {
-            let mut preds: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-            let mut succs: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-            let top = self.find_position(&value, MAX_LEVEL, start_preds, &mut preds, &mut succs);
+        let mut preds: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
+        let mut succs: [SkipNodePtr<T>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
+        // Start at `current_height` (max_height=1) instead of scanning all MAX_LEVEL
+        // empty slots; any upper-level null pred above `top` falls back to HEAD below.
+        let top = self.find_position(&new_value, 1, start_preds, &mut preds, &mut succs);
 
-            let curr = succs[0];
-            if curr.is_null() {
+        let initial = succs[0];
+        if initial.is_null() {
+            return None;
+        }
+
+        // SAFETY: `initial` and all non-null preds/succs entries are guard-protected
+        // nodes from `find_position` (caller holds the pin per the trait contract).
+        // `new_node` is exclusively owned until the splice CAS publishes it; every
+        // non-published exit reclaims its memory via `take_value_unlinked` +
+        // `dealloc_node_no_drop` before dropping the value.
+        unsafe {
+            if (*initial).is_sentinel() || (*initial).key() != &new_value {
                 return None;
             }
 
-            // SAFETY: `curr` and all preds/succs entries are guard-protected
-            // nodes from `find_position` (caller holds the pin per the trait
-            // contract). `new_node` is exclusively owned until the splice CAS
-            // publishes it; every non-published exit reclaims it via
-            // `take_value_unlinked` + `dealloc_node_no_drop`.
-            unsafe {
-                if (*curr).is_sentinel() || (*curr).key() != &value {
-                    return None;
-                }
+            // Resolve any already-published UPDATE replacement chain before
+            // allocating, and bail out immediately if `initial` (or its chain)
+            // is DELETE-marked.
+            let curr = SkipNode::resolve_replacement(initial)?;
 
-                // Match the replaced node's height: `preds` from this traversal
-                // then covers every level the new tower needs.
-                let height = (*curr).height();
-                let new_node = SkipNode::alloc_with_key(value, height);
+            // Match the replaced node's height: every node in an UPDATE
+            // replacement chain preserves height, so `new_node` can be reused
+            // across update-vs-update contention without reallocating or
+            // restarting `find_position` from HEAD.
+            let height = (*curr).height();
+            let new_node = SkipNode::alloc_with_key(new_value, height);
 
-                // SPLICE — the linearization point on success.
-                let spliced = loop {
-                    let next = SkipNode::get_next(curr, 0);
-                    let next_marked = MarkedPtr::new(next);
-                    if next_marked.is_any_marked() {
-                        break false; // a delete or another update marked first
-                    }
-                    // Unpublished: plain store; the CAS publishes with Release.
-                    SkipNode::set_next_relaxed(new_node, 0, next);
-                    let marked_new = MarkedPtr::new(new_node).with_update_mark(true);
-                    if SkipNode::cas_next_weak(curr, 0, next, marked_new.as_raw()).is_ok() {
-                        break true;
-                    }
-                };
+            // SPLICE — the linearization point on success.
+            let (curr, new_node, height) = Self::splice_replacement(curr, new_node, height)?;
+            // The replacement is visible. Even old-node cleanup can compare
+            // keys, so establish the new node's handoff before running it.
+            let tower = PendingTower::new(self, new_node, None);
 
-                if !spliced {
-                    value = (*new_node).take_value_unlinked();
-                    SkipNode::dealloc_node_no_drop(new_node);
-                    if MarkedPtr::new(SkipNode::get_next(curr, 0)).is_delete_marked() {
-                        // Deleted under us: this update linearizes after that
-                        // delete and fails (reads agree the key is absent).
-                        return None;
-                    }
-                    // Replaced under us: retry against the live replacement
-                    // (lock-free: the update we lost to completed its splice).
-                    continue;
-                }
-
-                // `curr` is now a level-0-marked zombie — run or hand off its
-                // physical teardown exactly as delete does. `size` is untouched
-                // (replacement, not removal).
-                let prev = (*curr)
-                    .linked_height
-                    .fetch_or(DEL_PENDING, Ordering::AcqRel);
-                if prev == height as u8 {
-                    self.physical_delete(curr, &preds);
-                }
-
-                // Link the replacement's tower. `preds` may be stale post-splice
-                // (insert_at_level / recover_pred tolerate that, including the
-                // equal-key run while `curr` is still linked at upper levels).
-                let mut new_preds = preds;
-                let node_key = (*new_node).key();
-                for level in 1..height {
-                    let mut pred = new_preds[level];
-                    if !self.insert_at_level(level, &mut pred, new_node, node_key, &new_preds) {
-                        break;
-                    }
-                    new_preds[level] = pred;
-                }
-
-                // Tower-quiescence publication for the NEW node — identical to
-                // insert's: if a delete or another update marked it mid-link, we
-                // inherit its deferred physical phase.
-                let prev_new = (*new_node)
-                    .linked_height
-                    .swap(height as u8, Ordering::AcqRel);
-                if prev_new & DEL_PENDING != 0 {
-                    self.physical_delete(new_node, &new_preds);
-                }
-
-                return Some(SkipNodePosition::new(new_preds, new_node, top));
+            // `curr` is now a level-0-marked zombie — run or hand off its
+            // physical teardown exactly as delete does. `size` is untouched
+            // (replacement, not removal).
+            let prev = (*curr)
+                .linked_height
+                .fetch_or(DEL_PENDING, Ordering::AcqRel);
+            if prev == height as u8 {
+                self.physical_delete(curr, Some(&preds));
             }
+
+            let mut new_preds = preds;
+            tower.link(&mut new_preds);
+
+            Some(SkipNodePosition::new(new_preds, new_node, top))
         }
     }
 }
 
 impl<T: Ord, G: Guard> SortedCollection<T> for SkipList<T, G> {
     fn contains(&self, key: &T) -> bool {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         self.search_key_internal(key)
-    }
-
-    /// Overrides the trait default, which retires the removed node itself.
-    /// SkipList retirement is INTERNAL — `physical_delete` runs exactly once
-    /// (deleter or inserter, per the `linked_height` handshake) and is the only
-    /// place a node is `defer_destroy`d. Retiring here too would double-free.
-    fn delete(&self, key: &T) -> bool {
-        let _guard = G::pin();
-        // SAFETY: guard pinned above.
-        unsafe { self.remove_from_internal(None, key) }.is_some()
-    }
-
-    /// Overrides the trait default for the same reason as [`Self::delete`]: the
-    /// node must not be retired here. Cloning after the logical removal is safe —
-    /// the pin keeps the node alive even if its (internal) retirement was already
-    /// deferred.
-    fn remove(&self, key: &T) -> Option<T>
-    where
-        T: Clone,
-    {
-        let _guard = G::pin();
-        // SAFETY: guard pinned above.
-        let pos = unsafe { self.remove_from_internal(None, key) }?;
-        // SAFETY: node pointer from the removal above; guard still pinned.
-        unsafe { self.apply_on_internal(pos.node_ptr(), |entry| entry.clone()) }
     }
 
     // `update` uses the default `SortedCollection::update` (a presence check): a set has
@@ -2359,20 +2629,22 @@ impl<T: Ord, G: Guard> SortedCollection<T> for SkipList<T, G> {
 // Value-CAS map: SkipList<MapEntry<K, V>>
 // ============================================================================
 //
-// `SkipList<Pair<K, V>>` is intentionally NOT a map: SkipList's node-replacement
-// UPDATE was removed because its lock-free *helping* variant could not guarantee
-// the old node was unreachable before retirement (use-after-free under real
-// reclamation, reproduced with EpochGuard + ASan). Non-helping node-replacement
-// remains in SortedList/SkipTrie and is validated epoch-safe there; SkipList uses
-// the `MapEntry<K, V>` payload instead (value behind an `AtomicPtr`).
+// `SkipList` provides two `MapCollection` backends with distinct trade-offs:
+//   1. `SkipList<MapEntry<K, V>>` (below): value behind an `AtomicPtr`, so
+//      `update` is a single value-pointer CAS without replacing or relinking
+//      the node tower.
+//   2. `SkipList<Pair<K, V>>` (further below): value stored inline in the node
+//      (single allocation per entry, better read locality), using the
+//      forward-splice node-replacement `update_internal` protocol and the
+//      `linked_height` handshake for epoch-safe retirement.
 //
-// The node is NEVER replaced, and the value pointer carries BOTH the value and
-// the entry's logical presence (null = tombstone), giving single-atomic
-// update↔remove linearization (see `map_entry.rs`):
+// In the value-CAS backend, the node is NEVER replaced, and the value pointer
+// carries BOTH the value and the entry's logical presence (null = tombstone),
+// giving single-atomic update↔remove linearization (see `map_entry.rs`):
 //   - `update`  = value-pointer CAS that fails on the tombstone; retires the old
 //     value through the guard (epoch-safe by construction).
 //   - `remove`  = CLAIM the value (swap null) — the linearization point — then
-//     clone-under-pin, retire the claimed value, and physically delete the node.
+//     retire the claimed value, physically delete the node, and clone-under-pin.
 //   - reads (`get`/`get_ref`/`find_and_apply`/`contains`) treat a null value
 //     pointer as absent.
 //   - `insert` HELPS finish a claimed (tombstoned) duplicate's physical delete
@@ -2388,21 +2660,15 @@ where
     type Guard = G;
     type Node = SkipNode<MapEntry<K, V>>;
 
-    fn guard(&self) -> &Self::Guard {
+    fn guard(&self) -> &G {
         &self.guard
     }
 
-    fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
+    unsafe fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
         let mut entry = MapEntry::new(key, value);
         loop {
-            let mut preds: [SkipNodePtr<MapEntry<K, V>>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-            // Map-layer counting: +1 at the successful publish. The shared set path
-            // does NOT count (a shared counter there serializes disjoint inserts).
-            match SkipList::insert_internal(self, entry, None, &mut preds).0 {
-                Ok(node) => {
-                    self.size.fetch_add(1, Ordering::Relaxed);
-                    return Some(node);
-                }
+            match self.insert_counted(entry, self.random_level()) {
+                Ok(node) => return Some(node),
                 Err(e) => {
                     // A node with this key is physically present and UNMARKED at
                     // level 0 (set-level Err contract). If its value is LIVE, the
@@ -2420,7 +2686,7 @@ where
                         [ptr::null_mut(); MAX_LEVEL];
                     let mut succs: [SkipNodePtr<MapEntry<K, V>>; MAX_LEVEL] =
                         [ptr::null_mut(); MAX_LEVEL];
-                    self.find_position(entry.key(), MAX_LEVEL, None, &mut hpreds, &mut succs);
+                    self.find_position(entry.key(), 1, None, &mut hpreds, &mut succs);
                     let existing = succs[0];
                     if existing.is_null() {
                         continue; // blocker already gone — retry
@@ -2436,14 +2702,14 @@ where
                             // re-traversal on retry handles it (snips marked).
                             continue;
                         }
-                        if !CollectionNode::key(&*existing).value_ptr().is_null() {
+                        if CollectionNode::key(&*existing).value_ptr().is_some() {
                             return None; // genuine live duplicate (drops the new entry)
                         }
                         // Claimed tombstone: finish the delete ourselves. Win or
                         // lose the mark race (vs the remover or another helper),
                         // the node is marked afterwards and the retry's traversal
-                        // snips it. Retirement is internal to the claim winner.
-                        self.mark_and_unlink(existing, &hpreds);
+                        // snips it. The handshake winner retires the node.
+                        self.mark_and_unlink(existing, Some(&hpreds), None);
                     }
                 }
             }
@@ -2452,21 +2718,20 @@ where
 
     /// Claim-first map removal (see [`MapEntry::claim_value`]): the CLAIM is the
     /// linearization point. This pointer-returning trait method cannot hand the
-    /// claimed value to the caller, so it retires it unread — prefer
-    /// [`MapCollection::remove`] (overridden below), which returns the claimed value.
+    /// claimed value to the caller, so it retires it unread — prefer the explicit
+    /// [`MapCollection::remove`] implementation below for an owned result.
+    /// It schedules destruction before cloning under the same pin.
     /// Returns `Some(node)` iff this call won the claim (the removal). The node is
-    /// NEVER the caller's to retire — SkipList retirement is internal to the
-    /// physical-phase winner (see `mark_and_unlink`); the default
-    /// [`MapCollection::remove`] (which retires) must stay overridden.
-    fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    /// never the caller's to retire: the backend owns node retirement through the
+    /// physical-phase winner (see `mark_and_unlink`).
+    unsafe fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
         // SAFETY: caller holds a pinned guard (trait contract).
         unsafe {
             let node = self.find_node_internal(key)?;
             let entry = CollectionNode::key(&*node);
             let claimed = entry.claim_value()?;
-            // Map-layer counting: -1 at the claim (the unique-winner linearization
-            // point). The shared mark/unlink machinery does NOT count — its mark
-            // winner may be an insert-helper, which must not decrement.
+            // Only the value claimer decrements for MapEntry. An insert
+            // or is_empty helper may win the later mark.
             self.size.fetch_sub(1, Ordering::Relaxed);
             self.guard
                 .defer_destroy(claimed, MapEntry::<K, V>::drop_value);
@@ -2475,18 +2740,16 @@ where
         }
     }
 
-    fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
         let node = self.find_node_internal(key)?;
         // Tombstone gate: a claimed entry is logically ABSENT even while its node is
         // still linked and unmarked (map remove claims first, then marks + unlinks).
         // SAFETY: `node` is guard-protected (caller's pin).
-        if unsafe { CollectionNode::key(&*node).value_ptr() }.is_null() {
-            return None;
-        }
+        unsafe { CollectionNode::key(&*node).value_ptr() }?;
         Some(node)
     }
 
-    fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
+    unsafe fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
     where
         F: FnOnce(&K, &V) -> R,
     {
@@ -2500,11 +2763,8 @@ where
         // claimed by a concurrent remove between our find and this load).
         unsafe {
             let entry = CollectionNode::key(&*curr);
-            let value = entry.value_ptr();
-            if value.is_null() {
-                return None; // linearizes after the concurrent remove's claim
-            }
-            Some(f(entry.key(), &*value))
+            let value = entry.value_ptr()?;
+            Some(f(entry.key(), value.as_ref()))
         }
     }
 
@@ -2516,7 +2776,7 @@ where
     /// remover's tombstone — so an update can never succeed after a remove it races,
     /// and a successful update's value is always observable (the racing remover
     /// returns it). This is what makes update↔remove histories linearizable.
-    fn update_internal(&self, key: K, value: V) -> bool {
+    unsafe fn update_internal(&self, key: K, value: V) -> bool {
         // find_node_internal precondition (pinned guard) is met by the caller.
         let node = match self.find_node_internal(&key) {
             Some(n) => n,
@@ -2543,8 +2803,8 @@ where
         }
     }
 
-    fn len_internal(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+    unsafe fn len_internal(&self) -> usize {
+        self.size.load(Ordering::Relaxed).max(0) as usize
     }
 }
 
@@ -2552,7 +2812,22 @@ impl<K, V, G: Guard> MapCollection<K, V> for SkipList<MapEntry<K, V>, G>
 where
     K: Eq + Ord,
 {
-    /// Claim-first removal. Linearizes at [`MapEntry::claim_value`] — the unique
+    fn contains(&self, key: &K) -> bool {
+        facade::contains::<Self, K, V>(self, key)
+    }
+
+    fn insert(&self, key: K, value: V) -> bool {
+        facade::insert::<Self, K, V>(self, key, value)
+    }
+
+    fn find_and_apply<F, R>(&self, key: &K, f: F) -> Option<R>
+    where
+        F: FnOnce(&K, &V) -> R,
+    {
+        facade::find_and_apply::<Self, K, V, F, R>(self, key, f)
+    }
+
+    /// Claim-first removal. Linearizes at `MapEntry::claim_value` — the unique
     /// winner of the value claim IS the removal, regardless of who later wins the
     /// physical level-0 mark. This serializes remove against the value-CAS `update`
     /// on the SAME atomic (the value pointer), so `remove` always returns the
@@ -2563,7 +2838,7 @@ where
     where
         V: Clone,
     {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard.pin();
         // SAFETY: guard pinned above for the find, claim, clone, and physical delete.
         unsafe {
             let node = self.find_node_internal(key)?;
@@ -2572,17 +2847,31 @@ where
             let claimed = entry.claim_value()?;
             // Map-layer counting: -1 at the claim (unique winner; see remove_internal).
             self.size.fetch_sub(1, Ordering::Relaxed);
-            // Clone under OUR pin, then retire: a concurrent pinned reader may still
-            // hold a borrow of the claimed value — it must never be freed inline.
-            let value = (*claimed).clone();
+            // Retire the claimed value and finish physical node deletion BEFORE
+            // cloning: `_guard` keeps `claimed` alive through `clone()` (and
+            // concurrent pinned readers may still hold a borrow, so it must never
+            // be freed inline). Ordering cleanup before `clone()` ensures that a
+            // panicking `V::clone` neither leaks `claimed` nor strands the
+            // tombstoned node. Node retirement happens inside the physical-phase
+            // winner (`mark_and_unlink` handshake), never here.
             self.guard
                 .defer_destroy(claimed, MapEntry::<K, V>::drop_value);
-            // Physical deletion (mark + unlink + retire node) is cleanup after the
-            // linearization point above; retirement happens inside the
-            // physical-phase winner (`mark_and_unlink` handshake), never here.
             self.finish_remove_claimed(node, key);
+            let value = (*claimed).clone();
             Some(value)
         }
+    }
+
+    fn update(&self, key: K, value: V) -> bool {
+        facade::update::<Self, K, V>(self, key, value)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map_is_empty(|entry| entry.value_ptr().is_some())
+    }
+
+    fn len(&self) -> usize {
+        facade::len::<Self, K, V>(self)
     }
 }
 
@@ -2593,12 +2882,11 @@ where
 {
     /// Physically delete a CLAIMED entry node: drive the shared logical/physical
     /// delete machinery (`mark_and_unlink`). Called after [`MapEntry::claim_value`]
-    /// won (the logical removal already happened). Retirement of both the value
-    /// (caller, before this) and the node (physical-phase winner, inside) is
-    /// handled elsewhere — this returns nothing and the caller must NOT retire.
+    /// won (the logical removal already happened). The backend removal path
+    /// retires the claimed value before this call. The handshake winner
+    /// retires the node, possibly later in the inserter.
     ///
-    /// Losing the level-0 mark race here is fine: a map-insert helper (see
-    /// `insert_internal`) or a set-API delete may finish the physical phase first.
+    /// An insert or is_empty helper may have already won the level-0 mark.
     ///
     /// # Safety
     /// - The caller must hold a pinned epoch guard covering `node` since before the
@@ -2608,11 +2896,11 @@ where
         // Re-locate to collect fresh predecessors. Identity check: keys are unique
         // among unmarked nodes, so as long as `node` is unmarked it is reachable at
         // level 0 and find_position must land exactly on it. If it doesn't, another
-        // thread won the level-0 mark (only marked nodes become unreachable) — the
-        // physical phase is theirs.
+        // thread won the level-0 mark (only marked nodes become unreachable)
+        // and is responsible for the cleanup handshake.
         let mut preds: [SkipNodePtr<MapEntry<K, V>>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
         let mut succs: [SkipNodePtr<MapEntry<K, V>>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
-        self.find_position(key, MAX_LEVEL, None, &mut preds, &mut succs);
+        self.find_position(key, 1, None, &mut preds, &mut succs);
 
         if succs[0] != node {
             // SAFETY (debug only): `node` is guard-protected per contract.
@@ -2626,7 +2914,7 @@ where
         // SAFETY: contract of this fn — `node` valid, guard-protected; `preds`
         // fresh from find_position for `node`'s key.
         unsafe {
-            self.mark_and_unlink(node, &preds);
+            self.mark_and_unlink(node, Some(&preds), None);
         }
     }
 
@@ -2637,9 +2925,9 @@ where
     ///
     /// Drop the handle promptly: while alive it pins the epoch and stalls reclamation.
     /// To keep a value past the read, deref and clone the inner `V`; for an owned copy
-    /// directly, use [`MapCollection::get`](crate::data_structures::hash::MapCollection::get).
+    /// directly, use [`MapCollection::get`].
     pub fn get_ref(&self, key: &K) -> Option<<G as Guard>::GuardedRef<'_, V>> {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         // SAFETY: guard pinned above for the find + value-pointer load.
         let node = self.find_node_internal(key)?;
         let curr = MarkedPtr::unmask(node);
@@ -2653,11 +2941,8 @@ where
         // is held. The null check guards the tombstone state (entry claimed by a
         // concurrent remove between our find and this load) — logically absent.
         unsafe {
-            let value_ptr = CollectionNode::key(&*curr).value_ptr();
-            if value_ptr.is_null() {
-                return None;
-            }
-            Some(G::make_ref(value_ptr))
+            let value_ptr = CollectionNode::key(&*curr).value_ptr()?;
+            Some(self.guard.make_ref(value_ptr.as_ptr()))
         }
     }
 }
@@ -2680,9 +2965,10 @@ where
 // This is the node-replacement analog of the value-CAS map's then-current-value guarantee.
 //
 // `Pair`'s Eq/Ord are KEY-ONLY, so lookups and replacement matching ignore the
-// value. Retirement is internal to the physical-phase winner — the default
-// `MapCollection::remove` (which retires) is overridden, and `update_internal`
-// does NOT `defer_destroy` the old node, UNLIKE SortedList/SkipTrie.
+// value. Retirement is internal to the physical-phase winner. Both remove and
+// update use the same mark-and-unlink handshake, and callers never retire the
+// returned node. Unlike SortedList/SkipTrie, `update_internal` therefore does
+// not call `defer_destroy` directly.
 
 impl<K, V, G: Guard> MapCollectionInternal<K, V> for SkipList<Pair<K, V>, G>
 where
@@ -2691,42 +2977,34 @@ where
     type Guard = G;
     type Node = SkipNode<Pair<K, V>>;
 
-    fn guard(&self) -> &Self::Guard {
+    fn guard(&self) -> &G {
         &self.guard
     }
 
-    fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
-        let mut preds: [SkipNodePtr<Pair<K, V>>; MAX_LEVEL] = [ptr::null_mut(); MAX_LEVEL];
+    unsafe fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
         // Err = a live carrier of this key exists (genuine duplicate, consistent
         // with map reads). Marked blockers are snipped/resolved inside the
         // set-level retry — this backend has no tombstones, so no helping loop
         // is needed here (unlike the MapEntry impl).
-        // Map-layer counting: +1 at the successful publish (the shared set path
-        // does not count). Node-replacement update is net-zero by construction.
-        let node = SkipList::insert_internal(self, Pair::new(key, value), None, &mut preds)
-            .0
-            .ok()?;
-        self.size.fetch_add(1, Ordering::Relaxed);
-        Some(node)
+        self.insert_counted(Pair::new(key, value), self.random_level())
+            .ok()
     }
 
-    fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
         // Logical removal (won the level-0 mark; retries past lost-to-update —
-        // lost-to-update retry). Retirement is INTERNAL: the caller must NOT retire the
-        // returned node (the default `MapCollection::remove` stays overridden).
+        // lost-to-update retry). The backend owns retirement through the unique
+        // physical-phase winner; the caller must never retire the returned node.
         // Map-layer counting: -1 iff THIS call won the mark (unique winner).
-        let node = SkipList::remove_internal(self, key, None)?;
-        self.size.fetch_sub(1, Ordering::Relaxed);
-        Some(node)
+        SkipList::remove_internal(self, key, None, Some(&self.size))
     }
 
-    fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
         // resolve_replacement inside makes an UPDATE-marked carrier resolve to
         // its replacement — reads never miss a continuously-present key.
         self.find_node_internal(key)
     }
 
-    fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
+    unsafe fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
     where
         F: FnOnce(&K, &V) -> R,
     {
@@ -2748,7 +3026,7 @@ where
         }
     }
 
-    fn update_internal(&self, key: K, value: V) -> bool {
+    unsafe fn update_internal(&self, key: K, value: V) -> bool {
         // SAFETY: guard pinned by caller (MapCollection::update). Old-node
         // retirement is INTERNAL to the node-replacement update (uniform trait
         // contract) — never defer here.
@@ -2757,8 +3035,8 @@ where
         }
     }
 
-    fn len_internal(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+    unsafe fn len_internal(&self) -> usize {
+        self.size.load(Ordering::Relaxed).max(0) as usize
     }
 }
 
@@ -2766,10 +3044,23 @@ impl<K, V, G: Guard> MapCollection<K, V> for SkipList<Pair<K, V>, G>
 where
     K: Eq + Ord,
 {
-    /// Overrides the trait default, which retires the removed node — SkipList
-    /// retirement is internal to the physical-phase winner; retiring here too
-    /// would double-free. Cloning under the pin is safe even though internal
-    /// retirement may already be deferred.
+    fn contains(&self, key: &K) -> bool {
+        facade::contains::<Self, K, V>(self, key)
+    }
+
+    fn insert(&self, key: K, value: V) -> bool {
+        facade::insert::<Self, K, V>(self, key, value)
+    }
+
+    fn find_and_apply<F, R>(&self, key: &K, f: F) -> Option<R>
+    where
+        F: FnOnce(&K, &V) -> R,
+    {
+        facade::find_and_apply::<Self, K, V, F, R>(self, key, f)
+    }
+
+    /// Retirement belongs to the backend's physical-phase winner. This public
+    /// method only clones under its pin; it must never retire the returned node.
     ///
     /// Linearizes at the level-0 DELETE mark, serialized against update's
     /// splice CAS on the same atomic — the returned value is therefore always
@@ -2778,13 +3069,25 @@ where
     where
         V: Clone,
     {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         // SAFETY: guard pinned above; the node returned by `remove_internal` is
         // guard-protected for the duration of the clone.
         unsafe {
             let node = MapCollectionInternal::remove_internal(self, key)?;
             Some(CollectionNode::key(&*node).value.clone())
         }
+    }
+
+    fn update(&self, key: K, value: V) -> bool {
+        facade::update::<Self, K, V>(self, key, value)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map_is_empty(|_| true)
+    }
+
+    fn len(&self) -> usize {
+        facade::len::<Self, K, V>(self)
     }
 }
 
@@ -2946,7 +3249,7 @@ mod tests {
             let mut p: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             let mut s: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             list.find_position(&10, MAX_LEVEL, None, &mut p, &mut s);
-            list.physical_delete(z, &p);
+            list.physical_delete(z, Some(&p));
 
             // Z must be physically unreachable at EVERY level before retirement is
             // sound; N must remain the (only) member.
@@ -2983,12 +3286,20 @@ mod tests {
         // (pre-fix it spins forever) and X must be unlinked.
         use super::{MAX_LEVEL, SkipNode};
         use crate::data_structures::MarkedPtr;
+        use crate::data_structures::internal::sorted_collection::CollectionNode;
+        use crate::guard::Guard;
+        use std::sync::Arc;
 
-        let list: &'static SkipList<i32, DeferredGuard> = Box::leak(Box::new(SkipList::new()));
+        struct SendNodePtr(*mut SkipNode<i32>);
+        // SAFETY: test transfers exclusive single-threaded ownership of the
+        // Arc-pinned fixture pointers to one worker thread.
+        unsafe impl Send for SendNodePtr {}
+
+        let list = Arc::new(SkipList::<i32, DeferredGuard>::new());
         // SAFETY: single-threaded construction; DeferredGuard defers frees; the
-        // list is intentionally leaked so the watchdog can fail the test cleanly
-        // (leaking the spinning worker) instead of hanging the suite on a regression.
-        let (head_addr, x_addr) = unsafe {
+        // Arc keeps the list alive if a regression stalls the watchdog worker,
+        // while joining on the passing path frees every allocation cleanly.
+        let (x, z) = unsafe {
             // X: key 10, height 1, inserted normally. HEAD -> X.
             let mut preds: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             let x = list
@@ -3011,40 +3322,78 @@ mod tests {
             SkipNode::cas_next(x, 0, xn, MarkedPtr::new(xn).with_mark(true).as_raw())
                 .expect("mark X@0");
 
-            (list.head() as usize, x as usize)
+            (x, z)
         };
 
         // Watchdog: the call must terminate. On regression the worker spins
-        // forever — we leak it and FAIL via the timeout instead of hanging.
+        // forever — we fail via the timeout instead of hanging the suite.
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let head = head_addr as *mut SkipNode<i32>;
-            let x = x_addr as *mut SkipNode<i32>;
-            // SAFETY: pointers built above on the leaked ('static) list; X is
-            // level-0 marked per the function's contract.
+        let worker_list = Arc::clone(&list);
+        let worker_x = SendNodePtr(x);
+        let worker = std::thread::spawn(move || {
+            let worker_x = worker_x;
+            let head = worker_list.head();
+            // SAFETY: pointers belong to `worker_list` (kept alive by the Arc);
+            // X is level-0 marked per `unlink_at_level`'s contract.
             let reason = unsafe {
                 let mut pred = head;
                 let mut preds: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
                 preds[1] = head; // recover_pred fallback target — closes the pre-fix cycle
-                list.unlink_at_level(0, &mut pred, x, &10, None, &preds)
+                let successor = MarkedPtr::unmask(SkipNode::get_next(worker_x.0, 0));
+                worker_list.unlink_at_level(0, &mut pred, worker_x.0, successor, Some(&10), &preds)
             };
             let _ = tx.send(reason);
         });
-        let reason = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("unlink_at_level did not terminate: solo advance/recover cycle on a marked equal-key candidate");
-
-        // X must be physically unreachable at level 0 (Z was help-snipped en route).
-        unsafe {
-            let x = x_addr as *mut SkipNode<i32>;
-            let mut curr = MarkedPtr::unmask(SkipNode::get_next(list.head(), 0));
-            while !curr.is_null() {
-                assert!(
-                    !std::ptr::eq(curr, x),
-                    "X still reachable at level 0 (unlink reason {reason})"
-                );
-                curr = MarkedPtr::unmask(SkipNode::get_next(curr, 0));
+        let reason = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(reason) => reason,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // Suppress SkipList::drop before rethrowing the worker's panic so a
+                // failure on intentionally marked reachable nodes cannot double-panic.
+                std::mem::forget(list);
+                match worker.join() {
+                    Err(payload) => std::panic::resume_unwind(payload),
+                    Ok(()) => panic!("watchdog worker exited without sending unlink reason"),
+                }
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Suppress SkipList::drop so timeout unwind cannot double-panic on the
+                // still-marked fixture if the worker exits concurrently.
+                std::mem::forget(list);
+                panic!(
+                    "unlink_at_level did not terminate within 10s: \
+                     solo advance/recover cycle on a marked equal-key candidate"
+                );
+            }
+        };
+        if let Err(payload) = worker.join() {
+            // Suppress SkipList::drop so a worker panic on a still-marked fixture
+            // cannot trigger a second panic during unwind and abort the test binary.
+            std::mem::forget(list);
+            std::panic::resume_unwind(payload);
+        }
+
+        // The fixture only ever contained Z and X at level 0. Both must be physically
+        // unlinked (Z help-snipped en route), so HEAD's unmasked level-0 link must be
+        // null. Checking HEAD directly also avoids an unbounded walk if a regression
+        // left a cycle through X or Z.
+        //
+        // SAFETY: the worker thread has joined, `list` is kept alive by this Arc, and
+        // `DeferredGuard` has not freed any nodes.
+        let head_next = unsafe { MarkedPtr::unmask(SkipNode::get_next(list.head(), 0)) };
+        if !head_next.is_null() {
+            // Suppress SkipList::drop so a regression failure does not double-panic
+            // on intentionally marked reachable nodes and abort the test process.
+            std::mem::forget(list);
+            panic!(
+                "expected empty level-0 list after unlink_at_level \
+                 (head_next={head_next:p}, x={x:p}, z={z:p}, unlink reason {reason})"
+            );
+        }
+        // SAFETY: neither X nor Z is linked at level 0 anymore, so register both with
+        // DeferredGuard so dropping `list` frees them cleanly (Miri leak-free).
+        unsafe {
+            list.guard.defer_destroy(x, SkipNode::<i32>::dealloc_ptr);
+            list.guard.defer_destroy(z, SkipNode::<i32>::dealloc_ptr);
         }
     }
 
@@ -3110,7 +3459,7 @@ mod tests {
             preds[0] = list.head();
             preds[1] = p_dead;
             assert!(
-                list.mark_and_unlink(victim, &preds),
+                list.mark_and_unlink(victim, Some(&preds), None),
                 "delete must win the mark"
             );
 
@@ -3200,49 +3549,8 @@ mod tests {
 
     #[test]
     fn test_insert_delete_cooperation_high_contention() {
-        // High contention: many threads inserting and deleting same keys
-        use crate::guard::DeferredGuard;
-        use std::sync::Arc;
-        use std::thread;
-
-        let list: Arc<SkipList<i32, DeferredGuard>> = Arc::new(SkipList::default());
-        let num_threads: i32 = 8;
-        let ops_per_thread: i32 = 100;
-
-        let mut handles = vec![];
-
-        for t in 0..num_threads {
-            let list_clone = Arc::clone(&list);
-            let handle = thread::spawn(move || {
-                for i in 0..ops_per_thread {
-                    let key = (t * 1000 + i) % 50; // Limited key space for contention
-
-                    if i % 2 == 0 {
-                        list_clone.insert(key);
-                    } else {
-                        list_clone.delete(&key);
-                    }
-                }
-            });
-            handles.push(handle);
-        }
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Verify list is consistent (sorted order)
-        let values = list.to_vec();
-        for window in values.windows(2) {
-            assert!(
-                window[0] < window[1],
-                "List not sorted: {} followed by {}",
-                window[0],
-                window[1]
-            );
-        }
-
-        println!("Insert/delete cooperation high contention test passed");
+        use crate::common_tests::sorted_collection_core_tests::shared_key_rounds;
+        shared_key_rounds::<SkipList<i32, DeferredGuard>>(8, 0, 50, 32, std::time::Duration::ZERO);
     }
 
     #[test]
@@ -3276,7 +3584,9 @@ mod tests {
         let map: SkipList<MapEntry<i32, u64>, DeferredGuard> = SkipList::new();
         assert!(MapCollection::insert(&map, 2, 20));
 
-        DeferredGuard::pin(); // no-op for DeferredGuard; kept to mirror the protocol
+        // DeferredGuard's token is (), but route the pin through the stored
+        // guard instance to mirror the collection protocol.
+        SortedCollectionInternal::guard(&map).pin();
         let node = map.find_node_internal(&2).expect("key present");
         // SAFETY: single-threaded test, DeferredGuard defers frees to drop.
         let entry = unsafe { crate::data_structures::CollectionNode::key(&*node) };
@@ -3296,9 +3606,13 @@ mod tests {
             "second remove must lose the claim"
         );
 
-        // Finish the physical removal exactly as the remover would (node
-        // retirement is internal to the physical-phase winner), then verify the
-        // key slot is reusable.
+        // Even before the claimer adjusts size or marks the node, the only
+        // entry is gone. Helping must leave the value and size to the claimer.
+        assert!(MapCollection::is_empty(&map));
+        assert_eq!(MapCollection::len(&map), 1);
+        map.size.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+
+        // Late cleanup by the original remover must be harmless.
         // SAFETY: we claimed the value above (unique winner); node observed live
         // under the pin.
         unsafe {
@@ -3307,6 +3621,730 @@ mod tests {
         }
         assert!(MapCollection::insert(&map, 2, 22));
         assert_eq!(MapCollection::get(&map, &2), Some(22));
+        assert_eq!(MapCollection::len(&map), 1);
+    }
+
+    #[test]
+    fn test_map_is_empty_during_delayed_insert_accounting() {
+        use super::MAX_LEVEL;
+        use crate::data_structures::{MapCollection, MapEntry, Pair};
+        use std::sync::atomic::Ordering;
+
+        fn check<T: Ord>(payload: T)
+        where
+            SkipList<T, DeferredGuard>: MapCollection<i32, u64>,
+        {
+            let map = SkipList::<T, DeferredGuard>::new();
+            assert!(MapCollection::is_empty(&map));
+            assert!(MapCollection::insert(&map, 100, 123));
+
+            // Stop the second insert just before its map-layer fetch_add.
+            let mut preds = [std::ptr::null_mut(); MAX_LEVEL];
+            assert!(map.insert_internal(payload, None, &mut preds).0.is_ok());
+            assert_eq!(MapCollection::remove(&map, &10), Some(456));
+            assert_eq!(MapCollection::len(&map), 0);
+            assert!(!MapCollection::is_empty(&map));
+            assert_eq!(MapCollection::get(&map, &100), Some(123));
+
+            map.size.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(MapCollection::len(&map), 1);
+            assert_eq!(MapCollection::remove(&map, &100), Some(123));
+            assert!(MapCollection::is_empty(&map));
+        }
+        check(MapEntry::new(10_i32, 456_u64));
+        check(Pair::new(10_i32, 456_u64));
+    }
+
+    #[test]
+    fn test_map_is_empty_reloads_head_after_front_insertion() {
+        use crate::data_structures::{MapCollection, MapEntry};
+        let map = SkipList::<MapEntry<i32, u64>, DeferredGuard>::new();
+        assert!(MapCollection::insert(&map, 20, 200));
+
+        // Interleave after observing the old first node's unmarked null
+        // successor, before reading its value. The map is never empty.
+        let empty = map.map_is_empty(|entry| {
+            if *entry.key() == 20 {
+                assert!(MapCollection::insert(&map, 10, 100));
+                assert_eq!(MapCollection::remove(&map, &20), Some(200));
+            }
+            entry.value_ptr().is_some()
+        });
+        assert!(!empty);
+        assert_eq!(MapCollection::get(&map, &10), Some(100));
+    }
+
+    mod tower_linking {
+        use super::super::{DEL_PENDING, MAX_LEVEL, SkipNode};
+        use super::{DeferredGuard, SkipList, SortedCollection};
+        use crate::data_structures::{CollectionNode, MapCollection, MapEntry, MarkedPtr, Pair};
+        use crate::guard::Guard;
+        use std::borrow::Borrow;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::rc::Rc;
+        use std::sync::atomic::Ordering;
+
+        type List<T> = SkipList<T, DeferredGuard>;
+        type Entry = MapEntry<Key, u64>;
+        type Observer = Box<dyn Fn(&Key)>;
+        struct Key(i32, Option<Observer>);
+
+        impl Clone for Key {
+            fn clone(&self) -> Self {
+                // Only the original node observes its own publication.
+                Self(self.0, None)
+            }
+        }
+
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl Eq for Key {}
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                if let Some(observe) = &other.1 {
+                    observe(other);
+                }
+                self.0.cmp(&other.0)
+            }
+        }
+
+        // 30 is a live successor of height at least three. The first comparison against
+        // 20 after it becomes the level-one head happens in insert_at_level(2),
+        // between the base mark check and the publishing CAS. If that changes,
+        // the tests fail on the missing retirement or missing panic.
+        fn observed_key<T: Borrow<Key> + 'static>(
+            map: &Rc<List<T>>,
+            on_link: impl Fn(&List<T>, *mut SkipNode<T>) + 'static,
+        ) -> Key {
+            let weak = Rc::downgrade(map);
+            // One-shot interruption. A subsequent remove may compare the
+            // same key when it encounters the unlinked third level.
+            let fired = std::cell::Cell::new(false);
+            Key(
+                20,
+                Some(Box::new(move |key| {
+                    if fired.get() {
+                        return;
+                    }
+                    let map = weak.upgrade().unwrap();
+                    // SAFETY: only nodes of height at least three follow HEAD. DeferredGuard
+                    // retains every allocation until this single-threaded map drops.
+                    unsafe {
+                        let node = SkipNode::get_next(map.head(), 1);
+                        assert!(!node.is_null());
+                        if !std::ptr::eq(CollectionNode::key(&*node).borrow(), key) {
+                            return;
+                        }
+                        assert_eq!(SkipNode::get_next(map.head(), 0), node);
+                        assert_ne!(SkipNode::get_next(map.head(), 2), node);
+                        assert_eq!((*node).linked_height.load(Ordering::Acquire), 0);
+                        fired.set(true);
+                        on_link(&map, node);
+                    }
+                })),
+            )
+        }
+
+        fn insert<T: Ord>(map: &List<T>, entry: T) -> *mut SkipNode<T> {
+            map.insert_counted(entry, 3).ok().expect("new key")
+        }
+
+        fn claim_during_link(map: &List<Entry>, node: *mut SkipNode<Entry>) {
+            // SAFETY: the observer passes the live first node. DeferredGuard
+            // keeps it and the claimed value allocated through these checks.
+            unsafe {
+                let entry = CollectionNode::key(&*node);
+                let value = entry.claim_value().expect("first claim");
+                assert!(!MapCollection::is_empty(map));
+                assert!(MarkedPtr::new(SkipNode::get_next(node, 0)).is_delete_marked());
+                assert_ne!(SkipNode::get_next(map.head(), 0), node);
+                assert_eq!(SkipNode::get_next(map.head(), 1), node);
+                assert_eq!((*node).linked_height.load(Ordering::Acquire), DEL_PENDING);
+                assert_eq!(map.guard.deferred_count(node), 0);
+                assert_eq!(MapCollection::len(map), 1);
+
+                // Resume the claimer with a lookup key without an observer.
+                map.size.fetch_sub(1, Ordering::Relaxed);
+                map.guard.defer_destroy(value, Entry::drop_value);
+                map.finish_remove_claimed(node, &Key(20, None));
+                assert_eq!(map.size.load(Ordering::Relaxed), 0);
+                assert_eq!(map.guard.deferred_count(value), 1);
+                assert_eq!(map.guard.deferred_count(node), 0);
+            }
+        }
+
+        fn assert_survivor_links<T>(map: &List<T>, survivor: *mut SkipNode<T>) {
+            // Inspect raw links before any lookup can help unlink a missed level.
+            // SAFETY: the survivor is live throughout the test.
+            unsafe {
+                for level in 0..(*survivor).height() {
+                    assert_eq!(SkipNode::get_next(map.head(), level), survivor);
+                    assert!(SkipNode::get_next(survivor, level).is_null());
+                }
+            }
+        }
+
+        fn assert_only_survivor<T>(map: &List<T>, survivor: *mut SkipNode<T>) {
+            assert_survivor_links(map, survivor);
+            assert_eq!(map.size.load(Ordering::Relaxed), 1);
+        }
+
+        #[test]
+        fn map_is_empty_hands_cleanup_to_unfinished_inserter() {
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Entry::new(Key(30, None), 1));
+            let key = observed_key(&map, claim_during_link);
+            let removed = insert(&map, Entry::new(key, 1));
+            assert_only_survivor(&map, survivor);
+            assert_eq!(map.guard.deferred_count(removed), 1);
+            assert_eq!(MapCollection::get(&*map, &Key(30, None)), Some(1));
+        }
+
+        #[derive(Clone, Copy)]
+        enum First {
+            Publisher,
+            Remover,
+            Race,
+        }
+
+        // Stop exactly after the level-zero CAS. Exercise the production
+        // completion and mark paths, including both orders of their RMWs.
+        fn check_handoff(first: First) {
+            use super::super::PendingTower;
+            use std::sync::mpsc::channel;
+            use std::time::Duration;
+
+            const LIMIT: Duration = Duration::from_secs(10);
+            let map = List::new();
+            let survivor = insert(&map, Pair::new(30, 1u64));
+            map.guard.pin();
+            let mut preds = [map.head(); MAX_LEVEL];
+            // SAFETY: the only live node is the height-three successor.
+            // Initialize every slot before publishing. DeferredGuard keeps
+            // all allocations alive until after the workers have joined.
+            let (node, pending) = unsafe {
+                let node = SkipNode::alloc_with_key(Pair::new(20, 2), 3);
+                for level in 0..3 {
+                    SkipNode::set_next_relaxed(node, level, survivor);
+                }
+                SkipNode::cas_next(map.head(), 0, survivor, node).unwrap();
+                (node, PendingTower::new(&map, node, Some(&map.size)))
+            };
+            // SAFETY: DeferredGuard retains the allocation even after retirement.
+            let state = || unsafe { (*node).linked_height.load(Ordering::Acquire) };
+            assert_eq!(state(), 0);
+            std::thread::scope(|scope| {
+                let (ready, started) = channel();
+                let (go, start) = channel();
+                let (done, result) = channel();
+                let list = &map;
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    start.recv_timeout(LIMIT).unwrap();
+                    done.send(MapCollection::remove(list, &20)).unwrap();
+                });
+                started.recv_timeout(LIMIT).unwrap();
+                // SAFETY: this is the sole publisher and preds starts at HEAD.
+                let finish = || unsafe { pending.link(&mut preds) };
+                match first {
+                    First::Remover => {
+                        go.send(()).unwrap();
+                        assert_eq!(result.recv_timeout(LIMIT).unwrap(), Some(2));
+                        assert_eq!(state(), DEL_PENDING);
+                        assert_eq!(map.guard.deferred_count(node), 0);
+                        finish();
+                        assert_eq!(state(), 3);
+                    }
+                    First::Publisher => {
+                        finish();
+                        assert_eq!(state(), 3);
+                        assert_eq!(map.guard.deferred_count(node), 0);
+                        go.send(()).unwrap();
+                        assert_eq!(result.recv_timeout(LIMIT).unwrap(), Some(2));
+                        assert_eq!(state(), 3 | DEL_PENDING);
+                    }
+                    First::Race => {
+                        go.send(()).unwrap();
+                        finish();
+                        assert_eq!(result.recv_timeout(LIMIT).unwrap(), Some(2));
+                        // No other writes are possible. Final 3 implies swap
+                        // read DEL_PENDING, final 3|DEL_PENDING implies fetch_or
+                        // read 3. In either case the first RMW read zero.
+                        assert!(state() == 3 || state() == 3 | DEL_PENDING);
+                    }
+                }
+            });
+            assert_only_survivor(&map, survivor);
+            assert_eq!(map.guard.deferred_count(node), 1);
+            assert_eq!(MapCollection::get(&map, &20), None);
+            assert_eq!(MapCollection::get(&map, &30), Some(1));
+        }
+
+        #[test]
+        fn removal_hands_off_to_publisher() {
+            check_handoff(First::Remover);
+        }
+
+        #[test]
+        fn completed_tower_leaves_cleanup_to_remover() {
+            check_handoff(First::Publisher);
+        }
+
+        #[test]
+        fn completion_racing_remove_retires_once() {
+            for _ in 0..64 {
+                check_handoff(First::Race);
+            }
+        }
+
+        fn expect_link_panic(f: impl FnOnce()) {
+            let panic = catch_unwind(AssertUnwindSafe(f)).expect_err("comparison must unwind");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"upper link"));
+        }
+
+        #[test]
+        fn set_insert_link_panic_preserves_presence_and_cleanup() {
+            let set = Rc::new(List::new());
+            let mut preds = [std::ptr::null_mut(); MAX_LEVEL];
+            let survivor = set
+                .insert_internal_with_height(Key(30, None), 3, None, &mut preds)
+                .0
+                .ok()
+                .expect("new successor");
+            let key = observed_key(&set, |_, _| panic!("upper link"));
+            // Exercise the public set path. Two trailing ones request
+            // height three, which the existing successor permits.
+            let saved = fastrand::get_seed();
+            let seed = (0..1024)
+                .find(|&s| fastrand::Rng::with_seed(s).u32(..).trailing_ones() == 2)
+                .expect("height-three seed");
+            fastrand::seed(seed);
+            expect_link_panic(|| {
+                SortedCollection::insert(&*set, key);
+            });
+            fastrand::seed(saved);
+
+            // SAFETY: the observer saw the height-three node published
+            // at level zero. DeferredGuard retains both allocations.
+            let node = unsafe {
+                let node = SkipNode::get_next(set.head(), 0);
+                assert!(!node.is_null());
+                assert_ne!(node, survivor);
+                assert_eq!((*node).linked_height.load(Ordering::Acquire), 3);
+                node
+            };
+            assert!(SortedCollection::contains(&*set, &Key(20, None)));
+            assert_eq!(set.guard.deferred_count(node), 0);
+            assert_eq!(set.size.load(Ordering::Relaxed), 0);
+            let removed = SortedCollection::remove(&*set, &Key(20, None));
+            assert_eq!(removed.map(|key| key.0), Some(20));
+            assert_survivor_links(&set, survivor);
+            assert_eq!(set.guard.deferred_count(node), 1);
+            assert_eq!(set.size.load(Ordering::Relaxed), 0);
+            drop(set);
+        }
+
+        #[test]
+        fn remove_and_drop_after_link_panic() {
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Entry::new(Key(30, None), 1));
+            let key = observed_key(&map, |_, _| panic!("upper link"));
+            expect_link_panic(|| {
+                insert(&map, Entry::new(key, 2));
+            });
+            // SAFETY: the interrupted insertion published its node at level zero.
+            let node = unsafe { SkipNode::get_next(map.head(), 0) };
+            let before = MapCollection::len(&*map);
+            let value = MapCollection::remove(&*map, &Key(20, None));
+            let retired = map.guard.deferred_count(node);
+            // No helping traversal between remove and drop.
+            // SAFETY: only the retained nodes 20 and 30 can follow HEAD.
+            let clean = unsafe { (0..3).all(|i| SkipNode::get_next(map.head(), i) == survivor) };
+            let after = MapCollection::len(&*map);
+            drop(map);
+            assert_eq!(value, Some(2));
+            assert_eq!((before, after, retired), (2, 1, 1));
+            assert!(clean);
+        }
+
+        type InlineEntry = Pair<Key, u64>;
+
+        // Stop the owner after the mark/splice. A reader bypasses the node
+        // before the owner's first predecessor load, with no failed CAS.
+        fn helped_unlink(replace: bool) {
+            use std::cell::Cell;
+            let map: List<InlineEntry> = List::new();
+            let comparisons = Rc::new(Cell::new(0));
+            let calls = Rc::clone(&comparisons);
+            let key = Key(20, Some(Box::new(move |_| calls.set(calls.get() + 1))));
+            let old = map.insert_counted(Pair::new(key, 1), 1).ok().unwrap();
+            let tail = map
+                .insert_counted(Pair::new(Key(30, None), 3), 1)
+                .ok()
+                .unwrap();
+            // SAFETY: exclusive DeferredGuard fixture. Both nodes are live.
+            // The helper only bypasses old, leaving retirement to its owner.
+            unsafe {
+                let successor = if replace {
+                    let new = SkipNode::alloc_with_key(Pair::new(Key(20, None), 2), 1);
+                    List::splice_replacement(old, new, 1).unwrap();
+                    (*new).linked_height.store(1, Ordering::Release);
+                    new
+                } else {
+                    let marked = MarkedPtr::new(tail).with_mark(true).as_raw();
+                    SkipNode::cas_next(old, 0, tail, marked).unwrap();
+                    map.size.fetch_sub(1, Ordering::Relaxed);
+                    tail
+                };
+                assert!(!MapCollection::is_empty(&map));
+                assert_eq!(SkipNode::get_next(map.head(), 0), successor);
+                assert_eq!(
+                    (*old).linked_height.fetch_or(DEL_PENDING, Ordering::AcqRel),
+                    1
+                );
+                let mut preds = [std::ptr::null_mut(); MAX_LEVEL];
+                preds[0] = map.head();
+                comparisons.set(0);
+                map.physical_delete(old, Some(&preds));
+                assert_eq!(comparisons.get(), 0);
+                assert_eq!(map.guard.deferred_count(old), 1);
+                assert_eq!(SkipNode::get_next(map.head(), 0), successor);
+            }
+            assert_eq!(
+                MapCollection::get(&map, &Key(20, None)),
+                replace.then_some(2)
+            );
+            assert_eq!(MapCollection::get(&map, &Key(30, None)), Some(3));
+        }
+
+        #[test]
+        fn helped_delete_skips_successor_comparison() {
+            helped_unlink(false);
+        }
+
+        #[test]
+        fn helped_update_skips_equal_key_replacement_comparison() {
+            helped_unlink(true);
+        }
+
+        fn interrupted_pair_insert() -> (Rc<List<InlineEntry>>, *mut SkipNode<InlineEntry>) {
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Pair::new(Key(30, None), 1u64));
+            insert(&map, Pair::new(Key(25, None), 4));
+            let weak = Rc::downgrade(&map);
+            // Interrupt the third level, then interrupt the greater-key
+            // shortcut on that missing level during remove or update.
+            let key = Key(
+                20,
+                Some(Box::new(move |key| {
+                    let map = weak.upgrade().unwrap();
+                    // SAFETY: the live height-three successor keeps level one
+                    // nonempty. DeferredGuard retains both candidate nodes.
+                    unsafe {
+                        let node = SkipNode::get_next(map.head(), 1);
+                        if std::ptr::eq(&CollectionNode::key(&*node).key, key) {
+                            if (*node).linked_height.load(Ordering::Acquire) == 0 {
+                                panic!("upper link");
+                            }
+                            panic!("unlink");
+                        }
+                    }
+                })),
+            );
+            expect_link_panic(|| {
+                insert(&map, Pair::new(key, 2));
+            });
+            // The unpublished slot still names 25. Removing it makes the
+            // clean head point at 30, forcing the keyed fallback.
+            assert_eq!(MapCollection::remove(&*map, &Key(25, None)), Some(4));
+            (map, survivor)
+        }
+
+        #[test]
+        fn comparison_panics_again_during_unlink() {
+            let (map, survivor) = interrupted_pair_insert();
+            // SAFETY: the insertion published its node before unwinding.
+            let node = unsafe { SkipNode::get_next(map.head(), 0) };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                MapCollection::remove(&*map, &Key(20, None))
+            }));
+            let after = MapCollection::len(&*map);
+            let retired = map.guard.deferred_count(node);
+            // SAFETY: DeferredGuard retains every allocation through drop.
+            let clean = unsafe { (0..3).all(|i| SkipNode::get_next(map.head(), i) == survivor) };
+            drop(map);
+            let panic = result.expect_err("unlink must unwind");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"unlink"));
+            assert_eq!(after, 1);
+            assert_eq!(retired, 1);
+            assert!(clean);
+        }
+
+        #[test]
+        fn old_unlink_panic_after_splice_finishes_replacement() {
+            let (map, survivor) = interrupted_pair_insert();
+            // SAFETY: the interrupted insertion published 20 before 30.
+            let old = unsafe { SkipNode::get_next(map.head(), 0) };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                MapCollection::update(&*map, Key(20, None), 3)
+            }));
+            let panic = result.expect_err("old node cleanup must unwind");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"unlink"));
+
+            // The splice committed, but the replacement never started its
+            // linking loop. Check raw links before any lookup can help.
+            // SAFETY: DeferredGuard retains all three height-three allocations.
+            let new = unsafe {
+                let new = SkipNode::get_next(map.head(), 0);
+                assert!(!new.is_null());
+                assert_ne!(new, old);
+                assert_ne!(new, survivor);
+                assert_eq!(SkipNode::get_next(new, 0), survivor);
+                for level in 1..3 {
+                    assert_eq!(SkipNode::get_next(map.head(), level), survivor);
+                }
+                assert_eq!((*new).linked_height.load(Ordering::Acquire), 3);
+                new
+            };
+            assert_eq!(map.guard.deferred_count(old), 1);
+            assert_eq!(map.guard.deferred_count(new), 0);
+            assert_eq!(MapCollection::len(&*map), 2);
+            assert_eq!(MapCollection::remove(&*map, &Key(20, None)), Some(3));
+            assert_eq!(map.guard.deferred_count(new), 1);
+            assert_eq!(map.guard.deferred_count(old), 1);
+            assert_only_survivor(&map, survivor);
+            drop(map);
+        }
+
+        #[test]
+        fn inherited_unlink_panic_retires_once_after_normal_link_exit() {
+            use std::cell::Cell;
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Pair::new(Key(30, None), 1u64));
+            let removed = Rc::new(Cell::new(std::ptr::null_mut::<SkipNode<InlineEntry>>()));
+            let record = Rc::clone(&removed);
+            let mut key = observed_key(&map, move |map, node| {
+                assert_eq!(MapCollection::remove(map, &Key(20, None)), Some(2));
+                // Change HEAD.next[3] from null to 40 without disturbing the
+                // pending level-two CAS from HEAD to 30. The absent fourth
+                // level must still take the keyed fallback after that CAS.
+                map.insert_counted(Pair::new(Key(40, None), 4), 4)
+                    .ok()
+                    .expect("new top-level successor");
+                // SAFETY: insertion still owns the unfinished tower.
+                assert_eq!(
+                    unsafe { (*node).linked_height.load(Ordering::Acquire) },
+                    DEL_PENDING
+                );
+                record.set(node);
+            });
+            let observe = key.1.take().unwrap();
+            let pending = Rc::clone(&removed);
+            key.1 = Some(Box::new(move |key| {
+                let node = pending.get();
+                if node.is_null() {
+                    return observe(key);
+                }
+                // SAFETY: DeferredGuard retains the recorded node. Check that
+                // the swap ran and the unlink reached the missing top level.
+                unsafe {
+                    assert_eq!((*node).linked_height.load(Ordering::Acquire), 4);
+                    assert!(MarkedPtr::new(SkipNode::get_next(node, 3)).is_delete_marked());
+                }
+                panic!("inherited unlink");
+            }));
+
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let _ = map.insert_counted(Pair::new(key, 2), 4);
+            }));
+            let panic = result.expect_err("keyed cleanup must unwind");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"inherited unlink"));
+            // Check the raw path before another traversal could help unlink.
+            // SAFETY: the fixture owns the map and both survivors are live.
+            unsafe {
+                let last = SkipNode::get_next(map.head(), 3);
+                assert!(!last.is_null());
+                assert_eq!(CollectionNode::key(&*last).key.0, 40);
+                for level in 0..3 {
+                    assert_eq!(SkipNode::get_next(map.head(), level), survivor);
+                    assert_eq!(SkipNode::get_next(survivor, level), last);
+                }
+            }
+            assert_eq!(MapCollection::remove(&*map, &Key(40, None)), Some(4));
+            assert_only_survivor(&map, survivor);
+            assert_eq!(MapCollection::len(&*map), 1);
+            assert_eq!(map.guard.deferred_count(removed.get()), 1);
+            drop(map);
+        }
+
+        #[test]
+        fn link_panic_with_pending_cleanup() {
+            use std::cell::Cell;
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Entry::new(Key(30, None), 1));
+            let removed = Rc::new(Cell::new(std::ptr::null_mut()));
+            let record = Rc::clone(&removed);
+            let mut key = observed_key(&map, move |map, node| {
+                claim_during_link(map, node);
+                record.set(node);
+                panic!("upper link");
+            });
+            // A keyed cleanup could call the comparator for the missing
+            // level. Record any such call without panicking a second time.
+            let compared = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&compared);
+            let observe = key.1.take().unwrap();
+            key.1 = Some(Box::new(move |k| {
+                if std::thread::panicking() {
+                    flag.set(true);
+                }
+                observe(k);
+            }));
+            expect_link_panic(|| {
+                insert(&map, Entry::new(key, 2));
+            });
+            assert!(!compared.get());
+            assert_only_survivor(&map, survivor);
+            assert_eq!(map.guard.deferred_count(removed.get()), 1);
+        }
+
+        #[test]
+        fn replacement_link_panic_preserves_size_and_cleanup() {
+            let map = Rc::new(List::new());
+            let survivor = insert(&map, Pair::new(Key(30, None), 1u64));
+            let old = insert(&map, Pair::new(Key(20, None), 2));
+            let key = observed_key(&map, |_, _| panic!("upper link"));
+            expect_link_panic(|| {
+                MapCollection::update(&*map, key, 3);
+            });
+            assert_eq!(map.guard.deferred_count(old), 1);
+            assert_eq!(MapCollection::len(&*map), 2);
+            // SAFETY: DeferredGuard retains the replacement until map drop.
+            let new = unsafe { SkipNode::get_next(map.head(), 0) };
+            let value = MapCollection::remove(&*map, &Key(20, None));
+            let retired = map.guard.deferred_count(new);
+            // SAFETY: the unremoved successor has height three.
+            let clean = unsafe { (0..3).all(|i| SkipNode::get_next(map.head(), i) == survivor) };
+            drop(map);
+            assert_eq!(value, Some(3));
+            assert_eq!(retired, 1);
+            assert!(clean);
+        }
+    }
+
+    #[test]
+    fn test_map_is_empty_retires_claimed_front_without_comparing_keys() {
+        use super::{MAX_LEVEL, SkipNode};
+        use crate::data_structures::{CollectionNode, MapEntry};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Key(i32, Arc<AtomicBool>);
+        impl PartialEq for Key {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Key {}
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                assert!(
+                    !self.1.load(Ordering::Relaxed),
+                    "comparison during is_empty"
+                );
+                self.0.cmp(&other.0)
+            }
+        }
+
+        let map = SkipList::<MapEntry<Key, i32>, DeferredGuard>::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let insert = |k| {
+            let mut preds = [std::ptr::null_mut(); MAX_LEVEL];
+            let entry = MapEntry::new(Key(k, armed.clone()), k);
+            let node = map
+                .insert_internal_with_height(entry, 3, None, &mut preds)
+                .0
+                .ok()
+                .expect("fresh key");
+            map.size.fetch_add(1, Ordering::Relaxed);
+            node
+        };
+        let old = insert(20);
+        // SAFETY: simulate a paused remover under DeferredGuard. The claim
+        // gives this single-threaded test sole ownership of the old value.
+        unsafe {
+            let value = CollectionNode::key(&*old).claim_value().unwrap();
+            map.size.fetch_sub(1, Ordering::Relaxed);
+            MapEntry::<Key, i32>::drop_value(value);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.map_is_empty(|entry| {
+                if entry.key().0 == 20 {
+                    // HEAD changed between the reader's loads and its help.
+                    insert(10);
+                    armed.store(true, Ordering::Relaxed);
+                }
+                entry.value_ptr().is_some()
+            })
+        }));
+        armed.store(false, Ordering::Relaxed);
+        // SAFETY: DeferredGuard retains all nodes until map drop. Let the
+        // original remover resume even on regression before reporting failure.
+        unsafe {
+            map.finish_remove_claimed(old, &Key(20, armed.clone()));
+            assert!(!result.expect("is_empty must not call Ord"));
+            for level in 0..3 {
+                let first = SkipNode::get_next(map.head(), level);
+                assert!(!first.is_null());
+                assert_eq!(CollectionNode::key(&*first).key().0, 10);
+                assert!(SkipNode::get_next(first, level).is_null());
+            }
+        }
+        drop(map);
+        // A detached but unretired key would still own an Arc.
+        assert_eq!(Arc::strong_count(&armed), 1);
+    }
+
+    #[test]
+    fn test_map_is_empty_preserves_pending_pair_splice() {
+        use super::{DEL_PENDING, SkipNode};
+        use crate::data_structures::{MapCollection, Pair};
+        use std::sync::atomic::Ordering;
+
+        let map = SkipList::<Pair<i32, u64>, DeferredGuard>::new();
+        assert!(MapCollection::insert(&map, 7, 70));
+        let old = map.find_node_internal(&7).unwrap();
+        // SAFETY: exclusive fixture, DeferredGuard keeps every node allocated.
+        // Stop the updater after the splice and before either tower handshake.
+        unsafe {
+            let height = (*old).height();
+            let new = SkipNode::alloc_with_key(Pair::new(7, 71), height);
+            let (_, new, _) = SkipList::<_, DeferredGuard>::splice_replacement(old, new, height)
+                .expect("uncontended splice");
+            let empty = MapCollection::is_empty(&map);
+            let front = SkipNode::get_next(map.head(), 0);
+            let prev = (*old).linked_height.fetch_or(DEL_PENDING, Ordering::AcqRel);
+            assert_eq!(prev, height as u8);
+            map.physical_delete(old, None);
+            (*new).linked_height.store(height as u8, Ordering::Release);
+            assert!(!empty);
+            assert_eq!(front, new);
+        }
+        assert_eq!(MapCollection::remove(&map, &7), Some(71));
+        assert!(MapCollection::is_empty(&map));
     }
 
     #[test]
@@ -3337,7 +4375,9 @@ mod tests {
         let flag2 = Arc::clone(&claimed_flag);
         let ins2 = Arc::clone(&inserted_flag);
         let remover = thread::spawn(move || {
-            DeferredGuard::pin(); // no-op for DeferredGuard; kept to mirror the protocol
+            // DeferredGuard's token is (), but route the pin through the
+            // stored guard instance to mirror the collection protocol.
+            SortedCollectionInternal::guard(&*m2).pin();
             let node = m2.find_node_internal(&7).expect("key present");
             // SAFETY: DeferredGuard defers frees to collection drop.
             let entry = unsafe { crate::data_structures::CollectionNode::key(&*node) };
@@ -3444,7 +4484,7 @@ mod tests {
             let mut p: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             let mut s: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             list.find_position(&10, MAX_LEVEL, None, &mut p, &mut s);
-            list.physical_delete(z, &p);
+            list.physical_delete(z, Some(&p));
 
             assert!(list.contains(&10));
             // Lost-to-update shape: delete after the update must succeed (on N).
@@ -3496,7 +4536,7 @@ mod tests {
             let mut p: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             let mut s: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
             list.find_position(&7, MAX_LEVEL, None, &mut p, &mut s);
-            list.physical_delete(z, &p);
+            list.physical_delete(z, Some(&p));
             assert!(!list.contains(&7));
             assert!(list.insert(7), "slot reusable after both teardowns");
         }
@@ -3553,5 +4593,1470 @@ mod tests {
         // These calls would panic before the fix (preds[32] OOB)
         assert!(list.contains(&42));
         assert!(!list.contains(&99));
+    }
+
+    #[test]
+    fn test_distant_hint_preserves_logarithmic_traversal() {
+        // Regression test: `find_position` must only adopt `hint_pred` when it is
+        // strictly ahead of `last_pred` (from higher levels). Previously, any
+        // unmarked `hint_pred` with key < target (or HEAD) overwrote `last_pred`,
+        // resetting lower levels back to a distant hint and turning O(log n)
+        // lookups / sparse batch inserts into an O(n) level-0 scan.
+        use crate::data_structures::ordered_iterator::Ordered;
+        use std::cell::Cell;
+        use std::cmp::Ordering as CmpOrd;
+
+        thread_local! {
+            static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct CountedKey(usize);
+
+        impl PartialOrd for CountedKey {
+            fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for CountedKey {
+            fn cmp(&self, other: &Self) -> CmpOrd {
+                COMPARISONS.with(|c| c.set(c.get() + 1));
+                self.0.cmp(&other.0)
+            }
+        }
+
+        fn reset_comparisons() {
+            COMPARISONS.with(|c| c.set(0));
+        }
+
+        fn comparisons() -> usize {
+            COMPARISONS.with(Cell::get)
+        }
+
+        const N: usize = 4096;
+        let list: SkipList<CountedKey, DeferredGuard> = SkipList::new();
+        for i in 0..N {
+            assert!(list.insert(CountedKey(i * 2)));
+        }
+
+        let far_key = CountedKey((N - 1) * 2);
+
+        // SAFETY: DeferredGuard defers all frees until drop; single-threaded test.
+        unsafe {
+            // 1. Distant non-HEAD hint: preds near key 20 at low levels.
+            let pos_early = list
+                .find_from_internal(None, &CountedKey(20), true)
+                .expect("early key must exist");
+            reset_comparisons();
+            let found = list.find_from_internal(Some(&pos_early), &far_key, true);
+            assert!(found.is_some(), "far key must be found with distant hint");
+            let comps_early = comparisons();
+            assert!(
+                comps_early < 500,
+                "distant hint regressed find_position to O(n): {comps_early} comparisons for N={N}"
+            );
+
+            // 2. All-HEAD hint (first element): HEAD must not overwrite an advanced last_pred.
+            let pos_first = list
+                .find_from_internal(None, &CountedKey(0), true)
+                .expect("first key must exist");
+            reset_comparisons();
+            let found_from_head_hint = list.find_from_internal(Some(&pos_first), &far_key, true);
+            assert!(
+                found_from_head_hint.is_some(),
+                "far key must be found with HEAD hint"
+            );
+            let comps_head = comparisons();
+            assert!(
+                comps_head < 500,
+                "HEAD hint regressed find_position to O(n): {comps_head} comparisons for N={N}"
+            );
+
+            // 3. Nearby hint: verify the O(1) forward hint path still works.
+            let near_hint = list
+                .find_from_internal(None, &CountedKey((N - 3) * 2), true)
+                .expect("near key must exist");
+            reset_comparisons();
+            let found_near = list.find_from_internal(Some(&near_hint), &far_key, true);
+            assert!(found_near.is_some(), "far key must be found with near hint");
+            let comps_near = comparisons();
+            assert!(
+                comps_near < 150,
+                "nearby hint should stay fast: {comps_near} comparisons"
+            );
+        }
+
+        // 4. Sparse sorted insert_batch with a large gap across the populated list.
+        reset_comparisons();
+        let inserted = list.insert_batch(Ordered::new(
+            [CountedKey(21), CountedKey((N - 1) * 2 - 1)].into_iter(),
+        ));
+        assert_eq!(inserted, 2);
+        let comps_batch = comparisons();
+        assert!(
+            comps_batch < 1000,
+            "sparse insert_batch regressed to O(n): {comps_batch} comparisons for N={N}"
+        );
+        assert!(list.contains(&CountedKey(21)));
+        assert!(list.contains(&CountedKey((N - 1) * 2 - 1)));
+    }
+
+    #[test]
+    fn test_map_remove_clone_panic_retires_value_and_unlinks_node() {
+        // Regression test: if `V::clone()` panics in `SkipList<MapEntry>::remove`,
+        // the claimed value must still be retired (not leaked) and the tombstoned
+        // node must already be physically unlinked rather than stranded.
+        use super::SkipNode;
+        use crate::data_structures::hash::MapCollection;
+        use crate::data_structures::{MapEntry, MarkedPtr};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+
+        struct PanicOnClone {
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Clone for PanicOnClone {
+            fn clone(&self) -> Self {
+                panic!("intentional clone panic");
+            }
+        }
+
+        impl Drop for PanicOnClone {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, AtomOrd::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let map: SkipList<MapEntry<i32, PanicOnClone>, DeferredGuard> = SkipList::new();
+        assert!(MapCollection::insert(
+            &map,
+            42,
+            PanicOnClone {
+                drops: Arc::clone(&drops),
+            },
+        ));
+
+        let result = catch_unwind(AssertUnwindSafe(|| MapCollection::remove(&map, &42)));
+        assert!(result.is_err(), "remove must propagate the clone panic");
+
+        // Entry must be logically absent AND physically unlinked at level 0.
+        assert_eq!(MapCollection::len(&map), 0);
+        assert!(!MapCollection::contains(&map, &42));
+        // SAFETY: single-threaded test; head is embedded inline.
+        let level0_first = unsafe { MarkedPtr::unmask(SkipNode::get_next(map.head(), 0)) };
+        assert!(
+            level0_first.is_null(),
+            "tombstoned node must be physically unlinked even when V::clone panics"
+        );
+
+        // DeferredGuard drops retired values when the collection drops — must run
+        // exactly once (proving `claimed` was retired and not leaked).
+        assert_eq!(drops.load(AtomOrd::SeqCst), 0);
+        drop(map);
+        assert_eq!(
+            drops.load(AtomOrd::SeqCst),
+            1,
+            "claimed value must be retired and dropped once, not leaked"
+        );
+    }
+
+    #[test]
+    fn test_map_len_never_wraps_on_remove_before_insert_increment() {
+        // Regression test: an insert publishes at level 0 before incrementing
+        // `self.size`. On an empty map, a concurrent `remove` can decrement
+        // `self.size` first, taking it transiently negative. `MapCollection::len`
+        // must clamp negative values to 0 (never wrap to `usize::MAX`), and
+        // `is_empty` must stay true; after the late increment runs, the count
+        // settles back to exact.
+        use super::{MAX_LEVEL, SkipNode};
+        use crate::data_structures::hash::MapCollection;
+        use crate::data_structures::{MapEntry, Pair};
+        use std::sync::atomic::Ordering as AtomOrd;
+
+        // 1. MapEntry backend
+        {
+            let map: SkipList<MapEntry<i32, u64>, DeferredGuard> = SkipList::new();
+            let mut preds: [*mut SkipNode<MapEntry<i32, u64>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            // Publish at level 0 WITHOUT running `size.fetch_add(1)` yet.
+            assert!(
+                SkipList::insert_internal(&map, MapEntry::new(1, 100), None, &mut preds)
+                    .0
+                    .is_ok()
+            );
+            // Concurrent remove runs `size.fetch_sub(1)` while `size == 0`.
+            assert_eq!(MapCollection::remove(&map, &1), Some(100));
+            assert_eq!(
+                MapCollection::len(&map),
+                0,
+                "MapEntry len must clamp transient negative count to 0, not wrap to usize::MAX"
+            );
+            assert!(MapCollection::is_empty(&map));
+
+            // Late inserter finishes its `size.fetch_add(1)`.
+            map.size.fetch_add(1, AtomOrd::Relaxed);
+            assert_eq!(MapCollection::len(&map), 0);
+            assert!(MapCollection::insert(&map, 1, 200));
+            assert_eq!(MapCollection::len(&map), 1);
+        }
+
+        // 2. Pair backend
+        {
+            let map: SkipList<Pair<i32, u64>, DeferredGuard> = SkipList::new();
+            let mut preds: [*mut SkipNode<Pair<i32, u64>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            // Publish at level 0 WITHOUT running `size.fetch_add(1)` yet.
+            assert!(
+                SkipList::insert_internal(&map, Pair::new(1, 100), None, &mut preds)
+                    .0
+                    .is_ok()
+            );
+            // Concurrent remove runs `size.fetch_sub(1)` while `size == 0`.
+            assert_eq!(MapCollection::remove(&map, &1), Some(100));
+            assert_eq!(
+                MapCollection::len(&map),
+                0,
+                "Pair len must clamp transient negative count to 0, not wrap to usize::MAX"
+            );
+            assert!(MapCollection::is_empty(&map));
+
+            // Late inserter finishes its `size.fetch_add(1)`.
+            map.size.fetch_add(1, AtomOrd::Relaxed);
+            assert_eq!(MapCollection::len(&map), 0);
+            assert!(MapCollection::insert(&map, 1, 200));
+            assert_eq!(MapCollection::len(&map), 1);
+        }
+    }
+
+    #[test]
+    fn test_map_len_concurrent_overlap_never_wraps() {
+        // Overlapping single-key insert/remove churn while a reader checks `len()`.
+        // With at most one distinct key in the map, `len()` must never expose a
+        // wrapped huge count and must be exact after writers join.
+        use crate::data_structures::hash::MapCollection;
+        use crate::data_structures::{MapEntry, Pair};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomOrd};
+        use std::thread;
+
+        fn run_single_key_overlap<M>()
+        where
+            M: MapCollection<i32, u64> + Default + Send + Sync + 'static,
+        {
+            let map = Arc::new(M::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let wrapped = Arc::new(AtomicBool::new(false));
+
+            let m_ins = Arc::clone(&map);
+            let s_ins = Arc::clone(&stop);
+            let inserter = thread::spawn(move || {
+                for v in 0..5_000u64 {
+                    let _ = m_ins.insert(1, v);
+                }
+                s_ins.store(true, AtomOrd::Release);
+            });
+
+            let m_rem = Arc::clone(&map);
+            let s_rem = Arc::clone(&stop);
+            let remover = thread::spawn(move || {
+                while !s_rem.load(AtomOrd::Acquire) {
+                    let _ = m_rem.remove(&1);
+                }
+            });
+
+            let m_len = Arc::clone(&map);
+            let s_len = Arc::clone(&stop);
+            let w_len = Arc::clone(&wrapped);
+            let reader = thread::spawn(move || {
+                while !s_len.load(AtomOrd::Acquire) {
+                    if m_len.len() > 2 {
+                        w_len.store(true, AtomOrd::Relaxed);
+                    }
+                }
+            });
+
+            inserter.join().unwrap();
+            remover.join().unwrap();
+            reader.join().unwrap();
+
+            assert!(
+                !wrapped.load(AtomOrd::Relaxed),
+                "concurrent len() observed wrapped negative count"
+            );
+            let expected = usize::from(map.contains(&1));
+            assert_eq!(map.len(), expected);
+        }
+
+        run_single_key_overlap::<SkipList<MapEntry<i32, u64>, DeferredGuard>>();
+        run_single_key_overlap::<SkipList<Pair<i32, u64>, DeferredGuard>>();
+    }
+
+    #[test]
+    fn test_recover_pred_and_next_skips_marked_level_slot() {
+        // Regression test: `recover_pred_and_next` must not return a predecessor
+        // whose `next[level]` slot is marked (even if `next[0]` appeared unmarked
+        // moments earlier), nor silently unmask its frozen slot.
+        use super::{MAX_LEVEL, SkipNode};
+        use crate::data_structures::MarkedPtr;
+
+        let list: SkipList<i32, DeferredGuard> = SkipList::new();
+        // SAFETY: single-threaded test; DeferredGuard defers all frees to drop.
+        unsafe {
+            let mut p: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
+            let p_live = list
+                .insert_internal_with_height(5, 3, None, &mut p)
+                .0
+                .expect("insert 5");
+            let p_race = list
+                .insert_internal_with_height(10, 3, None, &mut p)
+                .0
+                .expect("insert 10");
+            let n30 = list
+                .insert_internal_with_height(30, 3, None, &mut p)
+                .0
+                .expect("insert 30");
+
+            // Simulate the race window where `p_race.next[0]` was observed unmarked
+            // but `p_race.next[1]` is already marked (frozen -> n30 | DELETE).
+            let slot1 = SkipNode::get_next(p_race, 1);
+            assert!(std::ptr::eq(slot1, n30));
+            SkipNode::cas_next(
+                p_race,
+                1,
+                slot1,
+                MarkedPtr::new(slot1).with_mark(true).as_raw(),
+            )
+            .expect("mark p_race@1");
+
+            // preds[2] = p_race (marked at level 1), preds[3] = p_live (clean at level 1).
+            let mut preds: [*mut SkipNode<i32>; MAX_LEVEL] = [std::ptr::null_mut(); MAX_LEVEL];
+            preds[2] = p_race;
+            preds[3] = p_live;
+            let (recovered_pred, recovered_next) = list.recover_pred_and_next(1, &preds);
+            assert!(
+                std::ptr::eq(recovered_pred, p_live),
+                "must skip candidate whose next[level] is marked"
+            );
+            assert!(
+                !MarkedPtr::new(recovered_next).is_any_marked(),
+                "recovered next must be unmarked"
+            );
+            assert!(std::ptr::eq(recovered_next, p_race));
+
+            // If no higher live candidate exists, must fall back to HEAD.
+            let mut preds_only_marked: [*mut SkipNode<i32>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            preds_only_marked[2] = p_race;
+            let (head_pred, head_next) = list.recover_pred_and_next(1, &preds_only_marked);
+            assert!(std::ptr::eq(head_pred, list.head()));
+            assert!(std::ptr::eq(head_next, p_live));
+        }
+    }
+
+    #[test]
+    fn test_update_internal_follows_replacement_without_retraversal() {
+        // Regression test for w-f5695767536e & w-74a9a953ceac:
+        // 1. Direct `splice_replacement` tests (bypassing `find_position`'s snipping):
+        //    - UPDATE chain follow reuses the exact same `new_node` allocation
+        //      (`std::ptr::eq(published, candidate)`) when height matches.
+        //    - Defensive height-mismatch fallback reallocates to match the
+        //      replacement's height without prematurely dropping the payload.
+        //    - DELETE_MARK aborts, frees `new_node`, and drops the payload once.
+        // 2. End-to-end `update_internal` tests with a `PartialEq` hook that fires
+        //    AFTER `find_position` returns `initial` (during `(*initial).key() != &new_value`):
+        //    - Concurrent UPDATE during the hook: `update_internal` resolves the
+        //      replacement chain and succeeds in a SINGLE traversal (no second
+        //      `find_position` from HEAD).
+        //    - Concurrent DELETE during the hook: `update_internal` returns `None`,
+        //      drops the rejected payload once, and leaks zero nodes.
+        use super::{MAX_LEVEL, SkipNode};
+        use crate::data_structures::{CollectionNode, MarkedPtr, Pair};
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Debug)]
+        struct DropTracker {
+            value: u64,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // --- Part 1: Direct `splice_replacement` branch coverage ---
+        let drops = Arc::new(AtomicUsize::new(0));
+        // SAFETY: self-contained single-threaded node chain; every allocated node
+        // is explicitly deallocated via `CollectionNode::dealloc_ptr` below.
+        unsafe {
+            let n0 = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 100,
+                        drops: drops.clone(),
+                    },
+                ),
+                2,
+            );
+            let r1 = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 101,
+                        drops: drops.clone(),
+                    },
+                ),
+                2,
+            );
+            let r2 = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 102,
+                        drops: drops.clone(),
+                    },
+                ),
+                2,
+            );
+            SkipNode::set_next_relaxed(r2, 0, std::ptr::null_mut());
+            SkipNode::set_next_relaxed(r1, 0, MarkedPtr::new(r2).with_update_mark(true).as_raw());
+            SkipNode::set_next_relaxed(n0, 0, MarkedPtr::new(r1).with_update_mark(true).as_raw());
+
+            // 1a. Follow 2-hop UPDATE chain `n0 --U--> r1 --U--> r2` and reuse `candidate`.
+            let candidate = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 200,
+                        drops: drops.clone(),
+                    },
+                ),
+                2,
+            );
+            let drops_before = drops.load(Ordering::Relaxed);
+            let (replaced, published, height) =
+                SkipList::<Pair<u64, DropTracker>, DeferredGuard>::splice_replacement(
+                    n0, candidate, 2,
+                )
+                .expect("splice must follow 2-hop UPDATE chain to r2");
+            assert!(
+                std::ptr::eq(replaced, r2),
+                "splice must land on the live tail r2"
+            );
+            assert!(
+                std::ptr::eq(published, candidate),
+                "splice must reuse the pre-allocated new_node when heights match"
+            );
+            assert_eq!(height, 2);
+            assert_eq!(drops.load(Ordering::Relaxed), drops_before);
+            let r2_next = MarkedPtr::new(SkipNode::get_next(r2, 0));
+            assert!(r2_next.is_update_marked());
+            assert!(std::ptr::eq(r2_next.as_ptr(), candidate));
+
+            // 1b. Defensive height-mismatch fallback: attach height-3 replacement `r3`
+            // onto `candidate`, then splice a height-2 node starting at `r2`.
+            let r3 = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 201,
+                        drops: drops.clone(),
+                    },
+                ),
+                3,
+            );
+            SkipNode::set_next_relaxed(r3, 0, std::ptr::null_mut());
+            SkipNode::cas_next(
+                candidate,
+                0,
+                std::ptr::null_mut(),
+                MarkedPtr::new(r3).with_update_mark(true).as_raw(),
+            )
+            .expect("splice r3 onto candidate");
+
+            let mismatched = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 300,
+                        drops: drops.clone(),
+                    },
+                ),
+                2,
+            );
+            let (replaced_hm, published_hm, height_hm) =
+                SkipList::<Pair<u64, DropTracker>, DeferredGuard>::splice_replacement(
+                    r2, mismatched, 2,
+                )
+                .expect("splice must handle height mismatch defensively");
+            assert!(std::ptr::eq(replaced_hm, r3));
+            assert_eq!(height_hm, 3);
+            assert_eq!((*published_hm).height(), 3);
+            assert_eq!((*published_hm).key().value.value, 300);
+            assert_eq!(
+                drops.load(Ordering::Relaxed),
+                drops_before,
+                "height-mismatch reallocation must move the value without dropping it"
+            );
+
+            // 1c. DELETE_MARK abort: mark `published_hm` deleted, then call
+            // `splice_replacement` starting at `r3` (UPDATE -> DELETE chain).
+            SkipNode::cas_next(
+                published_hm,
+                0,
+                std::ptr::null_mut(),
+                MarkedPtr::new(std::ptr::null_mut())
+                    .with_mark(true)
+                    .as_raw(),
+            )
+            .expect("delete-mark published_hm");
+
+            let rejected_drops = Arc::new(AtomicUsize::new(0));
+            let rejected = SkipNode::alloc_with_key(
+                Pair::new(
+                    10u64,
+                    DropTracker {
+                        value: 400,
+                        drops: rejected_drops.clone(),
+                    },
+                ),
+                3,
+            );
+            let aborted = SkipList::<Pair<u64, DropTracker>, DeferredGuard>::splice_replacement(
+                r3, rejected, 3,
+            );
+            assert!(
+                aborted.is_none(),
+                "splice must abort when chain ends in DELETE_MARK"
+            );
+            assert_eq!(
+                rejected_drops.load(Ordering::Relaxed),
+                1,
+                "aborted splice must free new_node and drop its payload once"
+            );
+
+            // Clean up all manually allocated nodes so leak checkers stay clean.
+            for ptr in [n0, r1, r2, candidate, r3, published_hm] {
+                <SkipNode<Pair<u64, DropTracker>> as CollectionNode<_>>::dealloc_ptr(ptr);
+            }
+        }
+
+        // --- Part 2: End-to-end `update_internal` post-`find_position` race ---
+        // Fire a concurrent UPDATE (and then DELETE) inside `HookKey::eq`, which
+        // runs on `(*initial).key() != &new_value` right AFTER `find_position`
+        // returned `initial`.
+        thread_local! {
+            static CMP_COUNT: AtomicUsize = const { AtomicUsize::new(0) };
+            static EQ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct HookKey(u64);
+        impl PartialEq for HookKey {
+            fn eq(&self, other: &Self) -> bool {
+                let eq = self.0 == other.0;
+                if eq {
+                    let cb = EQ_HOOK.with(|slot| slot.borrow_mut().take());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+                eq
+            }
+        }
+        impl Eq for HookKey {}
+        impl PartialOrd for HookKey {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for HookKey {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                CMP_COUNT.with(|c| c.fetch_add(1, Ordering::Relaxed));
+                self.0.cmp(&other.0)
+            }
+        }
+
+        let list = Arc::new(SkipList::<Pair<HookKey, DropTracker>, DeferredGuard>::new());
+        let list_drops = Arc::new(AtomicUsize::new(0));
+        // Insert 20 height-1 keys so a full level-0 re-traversal from HEAD costs
+        // >= 20 comparisons (making any second `find_position` immediately obvious).
+        {
+            let mut preds: [*mut SkipNode<Pair<HookKey, DropTracker>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            for k in 1..=20u64 {
+                list.insert_internal_with_height(
+                    Pair::new(
+                        HookKey(k),
+                        DropTracker {
+                            value: k,
+                            drops: list_drops.clone(),
+                        },
+                    ),
+                    1,
+                    None,
+                    &mut preds,
+                )
+                .0
+                .expect("insert HookKey");
+            }
+        }
+
+        // 2a. Concurrent UPDATE runs right after `find_position` returns node 20:
+        // `update_internal` must resolve the replacement without re-running `find_position`.
+        let list_for_upd = list.clone();
+        let drops_for_upd = list_drops.clone();
+        let hook_cmps = Arc::new(AtomicUsize::new(0));
+        let hook_cmps_clone = hook_cmps.clone();
+        EQ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let before_hook = CMP_COUNT.with(|c| c.load(Ordering::Relaxed));
+                // SAFETY: single-threaded test; DeferredGuard defers frees to drop.
+                let winner = unsafe {
+                    list_for_upd.update_internal(
+                        None,
+                        Pair::new(
+                            HookKey(20),
+                            DropTracker {
+                                value: 201,
+                                drops: drops_for_upd,
+                            },
+                        ),
+                    )
+                };
+                assert!(winner.is_some(), "racing winner update must succeed");
+                let after_hook = CMP_COUNT.with(|c| c.load(Ordering::Relaxed));
+                hook_cmps_clone.store(after_hook - before_hook, Ordering::Relaxed);
+            }));
+        });
+
+        CMP_COUNT.with(|c| c.store(0, Ordering::Relaxed));
+        // SAFETY: single-threaded test; DeferredGuard defers frees to drop.
+        let pos = unsafe {
+            list.update_internal(
+                None,
+                Pair::new(
+                    HookKey(20),
+                    DropTracker {
+                        value: 202,
+                        drops: list_drops.clone(),
+                    },
+                ),
+            )
+        }
+        .expect("outer update must follow racing winner's replacement");
+        let total_cmps = CMP_COUNT.with(|c| c.load(Ordering::Relaxed));
+        let outer_cmps = total_cmps - hook_cmps.load(Ordering::Relaxed);
+        // Single level-0 scan of 20 items is 20 comparisons (+ <= 2 for unlink_at_level).
+        // A second `find_position` from HEAD would cost >= 40 comparisons.
+        assert!(
+            outer_cmps < 30,
+            "update_internal re-traversed from HEAD on update race: outer_cmps={outer_cmps}"
+        );
+        // SAFETY: guard-protected node from `update_internal`.
+        assert_eq!(unsafe { (*pos.node).key().value.value }, 202);
+
+        // 2b. Concurrent real `remove_internal` runs right after `find_position`
+        // returns node 20: `update_internal` must observe DELETE_MARK, return None,
+        // drop its payload once, and leak zero nodes (remove retires the node).
+        let list_for_del = list.clone();
+        EQ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let removed = list_for_del.remove_internal(
+                    &Pair::new(
+                        HookKey(20),
+                        DropTracker {
+                            value: 0,
+                            drops: Arc::new(AtomicUsize::new(0)),
+                        },
+                    ),
+                    None,
+                    None,
+                );
+                assert!(removed.is_some(), "racing remove must succeed");
+            }));
+        });
+        let rejected_drops = Arc::new(AtomicUsize::new(0));
+        // SAFETY: single-threaded test; DeferredGuard defers frees to drop.
+        let res = unsafe {
+            list.update_internal(
+                None,
+                Pair::new(
+                    HookKey(20),
+                    DropTracker {
+                        value: 203,
+                        drops: rejected_drops.clone(),
+                    },
+                ),
+            )
+        };
+        assert!(
+            res.is_none(),
+            "update_internal must return None when racing remove deletes candidate"
+        );
+        assert_eq!(
+            rejected_drops.load(Ordering::Relaxed),
+            1,
+            "rejected update value must be dropped exactly once"
+        );
+
+        // Verify the zero-leak claim: dropping `list` (and its DeferredGuard) must
+        // drop all 22 `DropTracker` values created with `list_drops` (20 initial
+        // inserts + racing winner update + outer update).
+        drop(list);
+        assert_eq!(
+            list_drops.load(Ordering::Relaxed),
+            22,
+            "all inserted and updated nodes must be dropped without leaks"
+        );
+    }
+
+    #[test]
+    fn test_update_internal_hot_key_contention_all_succeed() {
+        // Multi-threaded splice contention regression test for w-f5695767536e:
+        // 8 threads concurrently update the same hot key on `SkipList<Pair<u64, u64>>`.
+        // Every update must linearize and return `true`, leaving `len() == 1` and
+        // no duplicate keys visible during or after contention.
+        use crate::data_structures::Pair;
+        use crate::data_structures::hash::MapCollection;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let map = Arc::new(SkipList::<Pair<u64, u64>, DeferredGuard>::new());
+        assert!(MapCollection::insert(&*map, 42, 0));
+
+        let threads = 8usize;
+        let iters = 1_500u64;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let map = map.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..iters {
+                    let val = ((tid as u64) << 32) | i;
+                    assert!(
+                        MapCollection::update(&*map, 42, val),
+                        "update on continuously present hot key must never fail"
+                    );
+                    if i % 64 == 0 {
+                        assert!(
+                            MapCollection::get(&*map, &42).is_some(),
+                            "hot key must remain continuously present during updates"
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("updater thread panicked");
+        }
+
+        assert_eq!(MapCollection::len(&*map), 1);
+        assert!(MapCollection::get(&*map, &42).is_some());
+        let keys: Vec<u64> = map.iter().map(|p| p.key).collect();
+        assert_eq!(keys, vec![42]);
+    }
+
+    #[test]
+    fn test_update_and_remove_respect_current_height_and_handle_taller_node() {
+        // Regression test for w-2787403973d1:
+        // 1. `update_internal` and `find_from_internal` traverse only up to
+        //    `current_height` (not MAX_LEVEL = 32), leaving `preds[top..]` null.
+        // 2. When a node's height transiently exceeds `current_height` (e.g.
+        //    concurrent insert hasn't raised `current_height` yet), `update_internal`,
+        //    `remove_internal`, and `MapEntry::remove` (`finish_remove_claimed`) fall
+        //    back to HEAD for null `preds[level]` without null dereference and unlink
+        //    every level cleanly (validated by `debug_assert_unreachable`).
+        use super::{MAX_LEVEL, SkipNode};
+        use crate::data_structures::hash::MapCollection;
+        use crate::data_structures::{CollectionNode, MapEntry, MarkedPtr, Pair};
+        use crate::guard::Guard;
+        use std::sync::atomic::Ordering;
+
+        let list: SkipList<Pair<u64, u64>, DeferredGuard> = SkipList::new();
+        // SAFETY: single-threaded test; DeferredGuard defers frees to drop.
+        unsafe {
+            let mut p: [*mut SkipNode<Pair<u64, u64>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            list.insert_internal_with_height(Pair::new(10, 1), 1, None, &mut p)
+                .0
+                .expect("insert 10");
+            assert_eq!(list.current_height.load(Ordering::Relaxed), 1);
+
+            let upd_pos = list
+                .update_internal(None, Pair::new(10, 2))
+                .expect("update 10");
+            let (upd_preds, upd_valid_height) = upd_pos.preds();
+            assert_eq!(
+                upd_valid_height, 1,
+                "update_internal must start at current_height, not MAX_LEVEL"
+            );
+            assert!(
+                upd_preds[1..].iter().all(|ptr| ptr.is_null()),
+                "levels above current_height must remain untouched"
+            );
+
+            let find_pos = list
+                .find_from_internal(None, &Pair::new(10, 0), true)
+                .expect("find 10");
+            assert_eq!(
+                find_pos.preds().1,
+                1,
+                "find_from_internal must start at current_height, not MAX_LEVEL"
+            );
+
+            // Insert a height-6 node, then force `current_height` back to 1 to
+            // deterministically exercise `node.height() > current_height` (null
+            // `preds[1..6]`) in both `update_internal` and `remove_internal`.
+            let old_n20 = list
+                .insert_internal_with_height(Pair::new(20, 10), 6, None, &mut p)
+                .0
+                .expect("insert height-6 node 20");
+            list.current_height.store(1, Ordering::Relaxed);
+
+            let tall_upd = list
+                .update_internal(None, Pair::new(20, 20))
+                .expect("update tall node with stale current_height=1");
+            assert_eq!((*tall_upd.node).height(), 6);
+            assert_eq!((*tall_upd.node).key().value, 20);
+
+            // Check raw reachability BEFORE calling any helping public lookup
+            // (`MapCollection::get`), so release builds cannot hide an unlinked-
+            // level regression behind a traversal-side snip.
+            for level in 0..6 {
+                let mut cur = MarkedPtr::unmask(SkipNode::get_next(list.head(), level));
+                let mut found_new = false;
+                while !cur.is_null() {
+                    assert!(
+                        !std::ptr::eq(cur, old_n20),
+                        "replaced tall node must be unlinked at level {level}"
+                    );
+                    if std::ptr::eq(cur, tall_upd.node) {
+                        found_new = true;
+                    }
+                    cur = MarkedPtr::unmask(SkipNode::get_next(cur, level));
+                }
+                assert!(
+                    found_new,
+                    "updated tall node must be linked at level {level}"
+                );
+            }
+            assert_eq!(MapCollection::get(&list, &20), Some(20));
+
+            // Force `current_height` back to 1 again and remove the height-6 node.
+            list.current_height.store(1, Ordering::Relaxed);
+            let removed = list
+                .remove_internal(&Pair::new(20, 0), None, None)
+                .expect("remove tall node with stale current_height=1");
+            assert!(std::ptr::eq(removed, tall_upd.node));
+
+            // Release-visible unlink assertions BEFORE any helping public lookup:
+            // only height-1 key 10 remains, so every upper HEAD slot 1..6 must be
+            // null and level 0 must not reference `tall_upd.node`.
+            for level in 1..6 {
+                assert!(
+                    SkipNode::get_next(list.head(), level).is_null(),
+                    "removed tall Pair node still linked at HEAD level {level}"
+                );
+            }
+            let mut cur0 = MarkedPtr::unmask(SkipNode::get_next(list.head(), 0));
+            while !cur0.is_null() {
+                assert!(
+                    !std::ptr::eq(cur0, tall_upd.node),
+                    "removed tall Pair node still linked at level 0"
+                );
+                cur0 = MarkedPtr::unmask(SkipNode::get_next(cur0, 0));
+            }
+            assert!(MapCollection::get(&list, &20).is_none());
+        }
+
+        // Also verify `SkipList<MapEntry<u64, u64>>` (`finish_remove_claimed`) with
+        // `height > current_height`, checking raw slots BEFORE any helping lookup.
+        let map: SkipList<MapEntry<u64, u64>, DeferredGuard> = SkipList::new();
+        {
+            let mut p: [*mut SkipNode<MapEntry<u64, u64>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            map.insert_internal_with_height(MapEntry::new(99, 777), 6, None, &mut p)
+                .0
+                .ok()
+                .expect("insert tall MapEntry");
+            map.size.fetch_add(1, Ordering::Relaxed);
+            map.current_height.store(1, Ordering::Relaxed);
+        }
+        assert_eq!(MapCollection::remove(&map, &99), Some(777));
+        // SAFETY: single-threaded test; HEAD is embedded inline with MAX_LEVEL slots.
+        unsafe {
+            for level in 0..6 {
+                assert!(
+                    SkipNode::get_next(map.head(), level).is_null(),
+                    "removed tall MapEntry node still linked at HEAD level {level}"
+                );
+            }
+        }
+        assert_eq!(MapCollection::get(&map, &99), None);
+        assert_eq!(MapCollection::len(&map), 0);
+
+        // Also verify the `MapEntry` claimed-tombstone insert-helper path when the
+        // tombstoned node has `height > current_height` (null `hpreds[1..6]`).
+        let tomb_node = {
+            let mut p: [*mut SkipNode<MapEntry<u64, u64>>; MAX_LEVEL] =
+                [std::ptr::null_mut(); MAX_LEVEL];
+            let node = map
+                .insert_internal_with_height(MapEntry::new(100, 888), 6, None, &mut p)
+                .0
+                .ok()
+                .expect("insert tall MapEntry 100");
+            map.size.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: single-threaded test; simulate a remover that claimed the
+            // value (creating a tombstone) before its physical delete ran.
+            unsafe {
+                let claimed = CollectionNode::key(&*node)
+                    .claim_value()
+                    .expect("claim value on live MapEntry");
+                map.size.fetch_sub(1, Ordering::Relaxed);
+                map.guard
+                    .defer_destroy(claimed, MapEntry::<u64, u64>::drop_value);
+            }
+            map.current_height.store(1, Ordering::Relaxed);
+            node
+        };
+        assert!(
+            MapCollection::insert(&map, 100, 999),
+            "insert must help finish tall claimed tombstone and succeed"
+        );
+        // Check raw reachability across all 6 levels BEFORE `MapCollection::get`.
+        // SAFETY: single-threaded test; HEAD and all linked nodes are live.
+        unsafe {
+            for level in 0..6 {
+                let mut cur = MarkedPtr::unmask(SkipNode::get_next(map.head(), level));
+                while !cur.is_null() {
+                    assert!(
+                        !std::ptr::eq(cur, tomb_node),
+                        "tall claimed-tombstone MapEntry still linked at level {level}"
+                    );
+                    cur = MarkedPtr::unmask(SkipNode::get_next(cur, level));
+                }
+            }
+        }
+        assert_eq!(MapCollection::get(&map, &100), Some(999));
+        assert_eq!(MapCollection::len(&map), 1);
+    }
+
+    #[repr(align(64))]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+    struct Aligned64(u64);
+
+    #[test]
+    fn test_over_aligned_skip_node_tower_does_not_overlap_header() {
+        // Regression test for w-185c3361f5de: when `align_of::<T>() >
+        // align_of::<AtomicPtr<SkipNode<T>>>()` (e.g. `u128` on 64-bit or
+        // cache-line aligned types), the flexible tower array MUST start
+        // strictly at byte offset `size_of::<SkipNode<T>>()` — never inside
+        // `SkipNode<T>`'s trailing padding — so `&SkipNode<T>` references never
+        // overlap concurrent atomic writes to `next[0..]`.
+        use super::{HeadNode, MAX_LEVEL, SkipNode};
+        use crate::data_structures::{CollectionNode, MapEntry, Pair};
+        use std::sync::atomic::{AtomicPtr, AtomicU8};
+
+        // Confirm `SkipNode<Aligned64>` and `SkipNode<Pair<Aligned64, u128>>`
+        // genuinely have trailing padding after `linked_height` that the old
+        // zero-sized flexible-array field overlapped.
+        assert!(
+            std::mem::offset_of!(SkipNode<Aligned64>, linked_height)
+                + std::mem::size_of::<AtomicU8>()
+                < std::mem::size_of::<SkipNode<Aligned64>>(),
+            "test precondition: SkipNode<Aligned64> must have trailing padding"
+        );
+        assert!(
+            std::mem::offset_of!(SkipNode<Pair<Aligned64, u128>>, linked_height)
+                + std::mem::size_of::<AtomicU8>()
+                < std::mem::size_of::<SkipNode<Pair<Aligned64, u128>>>(),
+            "test precondition: SkipNode<Pair<Aligned64, u128>> must have trailing padding"
+        );
+
+        fn check_layout<T: Ord>(sample: T, dummy: T, check_payload: impl Fn(&T)) {
+            let node_size = std::mem::size_of::<SkipNode<T>>();
+            let node_align = std::mem::align_of::<SkipNode<T>>();
+            let ptr_align = std::mem::align_of::<AtomicPtr<SkipNode<T>>>();
+            let ptr_size = std::mem::size_of::<AtomicPtr<SkipNode<T>>>();
+            assert!(node_align >= ptr_align);
+            assert!(
+                node_align >= 4,
+                "MarkedPtr requires at least 4-byte alignment"
+            );
+            assert_eq!(node_size % ptr_align, 0);
+
+            for height in 1..=MAX_LEVEL {
+                let (layout, tower_offset) = SkipNode::<T>::layout_and_tower_offset(height);
+                assert_eq!(
+                    tower_offset, node_size,
+                    "flexible tower must start strictly past size_of::<SkipNode<T>>()"
+                );
+                assert_eq!(layout.align(), node_align);
+                assert!(tower_offset + height * ptr_size <= layout.size());
+            }
+
+            let head = HeadNode::<T>::new();
+            let head_base = &raw const head as usize;
+            let head_ptrs = &raw const head.pointers as usize;
+            assert_eq!(
+                head_ptrs - head_base,
+                node_size,
+                "HeadNode::pointers must align with SkipNode's flexible tower offset"
+            );
+
+            let list: SkipList<T, DeferredGuard> = SkipList::new();
+            let head_ptr = list.head();
+            // SAFETY: HEAD has MAX_LEVEL inline tower slots; check both bounds.
+            unsafe {
+                assert_eq!(
+                    SkipNode::tower_slot(head_ptr, 0) as usize,
+                    (&raw const list.head_node.pointers[0]) as usize
+                );
+                assert_eq!(
+                    SkipNode::tower_slot(head_ptr, MAX_LEVEL - 1) as usize,
+                    (&raw const list.head_node.pointers[MAX_LEVEL - 1]) as usize
+                );
+            }
+
+            let target = SkipNode::alloc_with_key(dummy, 1);
+            let node = SkipNode::alloc_with_key(sample, 4);
+            // SAFETY: `target` and `node` were allocated with heights 1 and 4;
+            // clean up immediately after checking.
+            unsafe {
+                let slot0 = SkipNode::tower_slot(node, 0) as usize;
+                let slot3 = SkipNode::tower_slot(node, 3) as usize;
+                assert_eq!(
+                    slot0,
+                    (node as usize) + node_size,
+                    "slot 0 must not overlap SkipNode<T>'s trailing padding"
+                );
+                assert_eq!(slot3, slot0 + 3 * ptr_size);
+                assert_eq!((node as usize) & 0b11, 0);
+
+                for level in 0..4 {
+                    assert!(SkipNode::get_next(node, level).is_null());
+                }
+
+                // Keep a live `&SkipNode<T>` across atomic tower writes via the
+                // original raw pointer. Under the old layout, tower slots
+                // overlapped trailing padding covered by `header_ref`.
+                let header_ref: &SkipNode<T> = &*node;
+                SkipNode::set_next_relaxed(node, 0, target);
+                assert_eq!(SkipNode::get_next(node, 0), target);
+                assert_eq!(
+                    SkipNode::cas_next(node, 3, std::ptr::null_mut(), target),
+                    Ok(std::ptr::null_mut())
+                );
+                assert_eq!(SkipNode::get_next(node, 3), target);
+
+                // Header metadata and full payload (key + value) read through
+                // the retained `&SkipNode<T>` must stay intact after tower writes.
+                assert_eq!(header_ref.height(), 4);
+                assert!(!header_ref.is_sentinel());
+                check_payload(CollectionNode::key(header_ref));
+
+                SkipNode::dealloc_node(node);
+                SkipNode::dealloc_node(target);
+            }
+        }
+
+        check_layout((), (), |&()| {});
+        check_layout(1u8, 0u8, |v| assert_eq!(*v, 1u8));
+        check_layout(1i32, 0i32, |v| assert_eq!(*v, 1i32));
+        check_layout(1u64, 0u64, |v| assert_eq!(*v, 1u64));
+        check_layout(1u128, 0u128, |v| assert_eq!(*v, 1u128));
+        check_layout(Pair::new(1u128, 2u128), Pair::new(0u128, 0u128), |p| {
+            assert_eq!((p.key, p.value), (1u128, 2u128));
+        });
+        check_layout(
+            MapEntry::new(1u128, 2u128),
+            MapEntry::new(0u128, 0u128),
+            |e| {
+                assert_eq!(*e.key(), 1u128);
+                // SAFETY: `e` owns a freshly boxed live `u128` value.
+                assert_eq!(unsafe { *e.value_ptr().unwrap().as_ref() }, 2u128);
+            },
+        );
+        check_layout(Aligned64(1), Aligned64(0), |v| {
+            assert_eq!(*v, Aligned64(1));
+        });
+        check_layout(
+            Pair::new(Aligned64(1), 2u128),
+            Pair::new(Aligned64(0), 0u128),
+            |p| {
+                assert_eq!((p.key, p.value), (Aligned64(1), 2u128));
+            },
+        );
+        check_layout(
+            MapEntry::new(Aligned64(1), 2u128),
+            MapEntry::new(Aligned64(0), 0u128),
+            |e| {
+                assert_eq!(*e.key(), Aligned64(1));
+                // SAFETY: `e` owns a freshly boxed live `u128` value.
+                assert_eq!(unsafe { *e.value_ptr().unwrap().as_ref() }, 2u128);
+            },
+        );
+    }
+
+    #[test]
+    fn test_over_aligned_concurrent_crud_and_reads() {
+        // Functional concurrency test for over-aligned payloads (`Aligned64`,
+        // `Pair<u128, u128>`, `MapEntry<u128, u128>`): verifies synchronized
+        // retained borrows and pending cursors across tower CAS mutations,
+        // multi-threaded `Aligned64` insert/delete churn with verified anchor
+        // lookups, disjoint-key updates with exact final values, and same-key
+        // contention across `Pair` replacement chains and `MapEntry` value CAS.
+        // (Deterministic header/tower non-overlap and `&SkipNode<T>` aliasing
+        // checks live in `test_over_aligned_skip_node_tower_does_not_overlap_header`.)
+        use crate::data_structures::{MapCollection, MapEntry, Pair};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        // Phase 1: Synchronized set test with cache-line aligned key
+        // (`Aligned64`). Acquire a pending cursor on key 10 and an independently
+        // held guarded reference to key 10 before spawning the writer, then
+        // insert 20 and delete 10 on the writer and join while both remain live.
+        let set = Arc::new(SkipList::<Aligned64, DeferredGuard>::new());
+        assert!(set.insert(Aligned64(10)));
+        assert!(set.insert(Aligned64(30)));
+
+        let cursor = set.iter();
+        {
+            let held = set
+                .find(&Aligned64(10))
+                .expect("key 10 must exist before deletion");
+            assert_eq!(*held, Aligned64(10));
+
+            let writer_set = Arc::clone(&set);
+            let writer = thread::spawn(move || {
+                assert!(writer_set.insert(Aligned64(20)));
+                assert!(writer_set.delete(&Aligned64(10)));
+            });
+            writer.join().unwrap();
+
+            assert_eq!(*held, Aligned64(10));
+        }
+
+        let scanned: Vec<u64> = cursor.map(|v| v.0).collect();
+        assert_eq!(scanned, vec![10, 20, 30]);
+        assert!(!set.contains(&Aligned64(10)));
+        assert_eq!(set.find_and_apply(&Aligned64(10), |v| v.0), None);
+        let fresh_scan: Vec<u64> = set.iter().map(|v| v.0).collect();
+        assert_eq!(fresh_scan, vec![20, 30]);
+
+        // Phase 2: Multi-threaded insert/delete churn + verified non-key payload
+        // reads on `Pair<Aligned64, u128>` (64-byte aligned header with 7 tower
+        // slots past trailing padding). Writers churn disjoint keys while
+        // readers verify permanent anchor payloads stay intact and any observed
+        // churn entry carries its matching independent `u128` payload.
+        #[cfg(miri)]
+        const CHURN_KEYS: u64 = 8;
+        #[cfg(not(miri))]
+        const CHURN_KEYS: u64 = 32;
+        #[cfg(miri)]
+        const CHURN_ROUNDS: u64 = 8;
+        #[cfg(not(miri))]
+        const CHURN_ROUNDS: u64 = 60;
+        const ANCHOR_BASE: u64 = 1000;
+        const ANCHOR_COUNT: u64 = 8;
+        let payload_for = |k: u64| ((k as u128) << 64) ^ 0xA5A5_5A5A_F00D_CAFE_u128;
+
+        let churn_set = Arc::new(SkipList::<Pair<Aligned64, u128>, DeferredGuard>::new());
+        for a in 0..ANCHOR_COUNT {
+            let anchor = ANCHOR_BASE + a;
+            assert!(MapCollection::insert(
+                &*churn_set,
+                Aligned64(anchor),
+                payload_for(anchor)
+            ));
+        }
+
+        let churn_barrier = Arc::new(Barrier::new(4));
+        let mut churn_handles = Vec::with_capacity(4);
+        for tid in 0..4u64 {
+            let s = Arc::clone(&churn_set);
+            let b = Arc::clone(&churn_barrier);
+            churn_handles.push(thread::spawn(move || {
+                b.wait();
+                if tid < 2 {
+                    for _ in 0..CHURN_ROUNDS {
+                        for k in (tid..CHURN_KEYS).step_by(2) {
+                            assert!(MapCollection::insert(&*s, Aligned64(k), payload_for(k)));
+                            assert_eq!(
+                                MapCollection::remove(&*s, &Aligned64(k)),
+                                Some(payload_for(k))
+                            );
+                        }
+                    }
+                } else {
+                    for _ in 0..CHURN_ROUNDS {
+                        for a in 0..ANCHOR_COUNT {
+                            let anchor = ANCHOR_BASE + a;
+                            assert_eq!(
+                                MapCollection::find_and_apply(&*s, &Aligned64(anchor), |k, v| (
+                                    k.0, *v
+                                )),
+                                Some((anchor, payload_for(anchor))),
+                                "permanent align(64) anchor must stay visible with intact payload"
+                            );
+                        }
+                        for k in 0..CHURN_KEYS {
+                            if let Some((observed_k, observed_v)) =
+                                MapCollection::find_and_apply(&*s, &Aligned64(k), |k, v| (k.0, *v))
+                            {
+                                assert_eq!(observed_k, k);
+                                assert_eq!(observed_v, payload_for(k));
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        for h in churn_handles {
+            h.join().unwrap();
+        }
+        let settled_anchors: Vec<(u64, u128)> =
+            churn_set.iter().map(|p| (p.key.0, p.value)).collect();
+        let expected_anchors: Vec<(u64, u128)> = (ANCHOR_BASE..ANCHOR_BASE + ANCHOR_COUNT)
+            .map(|a| (a, payload_for(a)))
+            .collect();
+        assert_eq!(settled_anchors, expected_anchors);
+
+        // Phase 3: Synchronized retained-value test for `Pair<u128, u128>` and
+        // `MapEntry<u128, u128>`: hold the old value reference across a writer
+        // updating 101 -> 202, verify retained 101 vs fresh 202.
+        let sync_pair = Arc::new(SkipList::<Pair<u128, u128>, DeferredGuard>::new());
+        let sync_entry = Arc::new(SkipList::<MapEntry<u128, u128>, DeferredGuard>::new());
+        assert!(MapCollection::insert(&*sync_pair, 101u128, 101u128));
+        assert!(MapCollection::insert(&*sync_entry, 101u128, 101u128));
+
+        {
+            let held_pair = sync_pair
+                .find(&Pair::new(101u128, 0u128))
+                .expect("pair key 101 must exist");
+            let held_entry = sync_entry
+                .get_ref(&101u128)
+                .expect("entry key 101 must exist");
+            assert_eq!((held_pair.key, held_pair.value), (101, 101));
+            assert_eq!(*held_entry, 101);
+
+            let pm = Arc::clone(&sync_pair);
+            let em = Arc::clone(&sync_entry);
+            let writer = thread::spawn(move || {
+                assert!(MapCollection::update(&*pm, 101u128, 202u128));
+                assert!(MapCollection::update(&*em, 101u128, 202u128));
+            });
+            writer.join().unwrap();
+
+            assert_eq!((held_pair.key, held_pair.value), (101, 101));
+            assert_eq!(*held_entry, 101);
+        }
+
+        assert_eq!(MapCollection::get(&*sync_pair, &101u128), Some(202u128));
+        assert_eq!(
+            *sync_entry.get_ref(&101u128).expect("key 101 must remain"),
+            202u128
+        );
+
+        // Phase 4: Multi-threaded concurrent updates (asserted to succeed) and
+        // verified reads on `Pair<u128, u128>` and `MapEntry<u128, u128>`, plus
+        // exact final-value verification after join.
+        #[cfg(miri)]
+        const KEYS: u128 = 8;
+        #[cfg(not(miri))]
+        const KEYS: u128 = 32;
+        #[cfg(miri)]
+        const ROUNDS: u128 = 10;
+        #[cfg(not(miri))]
+        const ROUNDS: u128 = 120;
+
+        let pair_map = Arc::new(SkipList::<Pair<u128, u128>, DeferredGuard>::new());
+        let entry_map = Arc::new(SkipList::<MapEntry<u128, u128>, DeferredGuard>::new());
+        for k in 0..KEYS {
+            let initial = k << 64;
+            assert!(MapCollection::insert(&*pair_map, k, initial));
+            assert!(MapCollection::insert(&*entry_map, k, initial));
+        }
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for tid in 0..4u128 {
+            let pm = Arc::clone(&pair_map);
+            let em = Arc::clone(&entry_map);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                if tid < 2 {
+                    for r in 1..=ROUNDS {
+                        for k in (tid..KEYS).step_by(2) {
+                            let v = (k << 64) | r;
+                            assert!(MapCollection::update(&*pm, k, v));
+                            assert!(MapCollection::update(&*em, k, v));
+                        }
+                    }
+                } else {
+                    for _ in 0..ROUNDS {
+                        for k in 0..KEYS {
+                            let pv = MapCollection::get(&*pm, &k)
+                                .expect("pair key must remain visible during updates");
+                            assert_eq!(pv >> 64, k);
+                            assert!((pv & u64::MAX as u128) <= ROUNDS);
+
+                            let ev = em
+                                .get_ref(&k)
+                                .expect("entry key must remain visible during updates");
+                            assert_eq!(*ev >> 64, k);
+                            assert!((*ev & u64::MAX as u128) <= ROUNDS);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(MapCollection::len(&*pair_map), KEYS as usize);
+        assert_eq!(MapCollection::len(&*entry_map), KEYS as usize);
+        for k in 0..KEYS {
+            let expected_val = (k << 64) | ROUNDS;
+            assert_eq!(
+                MapCollection::get(&*pair_map, &k),
+                Some(expected_val),
+                "pair_map final value mismatch for key {k}"
+            );
+            assert_eq!(
+                *entry_map.get_ref(&k).expect("entry key must exist"),
+                expected_val,
+                "entry_map final value mismatch for key {k}"
+            );
+        }
+        let pair_keys: Vec<u128> = pair_map.iter().map(|p| p.key).collect();
+        let entry_keys: Vec<u128> = entry_map.iter().map(|e| *e.key()).collect();
+        let expected: Vec<u128> = (0..KEYS).collect();
+        assert_eq!(pair_keys, expected);
+        assert_eq!(entry_keys, expected);
+
+        // Phase 5: Coordinated same-key contention on `Pair<u128, u128>` and
+        // `MapEntry<u128, u128>` in two waves so multiple writers race on the
+        // SAME keys (exercising `Pair` UPDATE replacement chains and `MapEntry`
+        // value-CAS contention) while rejecting stale round-0 reads and
+        // guaranteeing exact `CONTENDED_ROUNDS` after the final wave joins
+        // without any post-assertion barrier that could hang on failure.
+        #[cfg(miri)]
+        const CONTENDED_KEYS: u128 = 2;
+        #[cfg(not(miri))]
+        const CONTENDED_KEYS: u128 = 4;
+        #[cfg(miri)]
+        const CONTENDED_ROUNDS: u128 = 6;
+        #[cfg(not(miri))]
+        const CONTENDED_ROUNDS: u128 = 40;
+
+        let shared_pair = Arc::new(SkipList::<Pair<u128, u128>, DeferredGuard>::new());
+        let shared_entry = Arc::new(SkipList::<MapEntry<u128, u128>, DeferredGuard>::new());
+        for k in 0..CONTENDED_KEYS {
+            let initial = k << 64;
+            assert!(MapCollection::insert(&*shared_pair, k, initial));
+            assert!(MapCollection::insert(&*shared_entry, k, initial));
+        }
+
+        // Wave 1: multi-round same-key races (rounds 1..CONTENDED_ROUNDS).
+        // Every read immediately following a successful update must observe a
+        // non-zero round in `1..CONTENDED_ROUNDS` (never the initial round 0).
+        let wave1_barrier = Arc::new(Barrier::new(4));
+        let mut wave1_handles = Vec::with_capacity(4);
+        for tid in 0..4u128 {
+            let pm = Arc::clone(&shared_pair);
+            let em = Arc::clone(&shared_entry);
+            let b = Arc::clone(&wave1_barrier);
+            wave1_handles.push(thread::spawn(move || {
+                b.wait();
+                for r in 1..CONTENDED_ROUNDS {
+                    for k in 0..CONTENDED_KEYS {
+                        let v = (k << 64) | (tid << 32) | r;
+                        assert!(MapCollection::update(&*pm, k, v));
+                        let pv = MapCollection::get(&*pm, &k)
+                            .expect("contended pair key must stay visible");
+                        assert_eq!(pv >> 64, k);
+                        assert!(((pv >> 32) & 0xffff_ffff) < 4);
+                        assert!((1..CONTENDED_ROUNDS).contains(&(pv & 0xffff_ffff)));
+
+                        assert!(MapCollection::update(&*em, k, v));
+                        let ev = em
+                            .get_ref(&k)
+                            .expect("contended entry key must stay visible");
+                        assert_eq!(*ev >> 64, k);
+                        assert!(((*ev >> 32) & 0xffff_ffff) < 4);
+                        assert!((1..CONTENDED_ROUNDS).contains(&(*ev & 0xffff_ffff)));
+                    }
+                }
+            }));
+        }
+        for h in wave1_handles {
+            h.join().unwrap();
+        }
+
+        // Wave 2: final contended round (`CONTENDED_ROUNDS`) after all Wave 1
+        // writes have completed, so every immediate post-update read and every
+        // settled value after join MUST observe exact `CONTENDED_ROUNDS`.
+        let wave2_barrier = Arc::new(Barrier::new(4));
+        let mut wave2_handles = Vec::with_capacity(4);
+        for tid in 0..4u128 {
+            let pm = Arc::clone(&shared_pair);
+            let em = Arc::clone(&shared_entry);
+            let b = Arc::clone(&wave2_barrier);
+            wave2_handles.push(thread::spawn(move || {
+                b.wait();
+                for k in 0..CONTENDED_KEYS {
+                    let v = (k << 64) | (tid << 32) | CONTENDED_ROUNDS;
+                    assert!(MapCollection::update(&*pm, k, v));
+                    let pv = MapCollection::get(&*pm, &k)
+                        .expect("contended pair key must stay visible in final round");
+                    assert_eq!(pv >> 64, k);
+                    assert!(((pv >> 32) & 0xffff_ffff) < 4);
+                    assert_eq!(pv & 0xffff_ffff, CONTENDED_ROUNDS);
+
+                    assert!(MapCollection::update(&*em, k, v));
+                    let ev = em
+                        .get_ref(&k)
+                        .expect("contended entry key must stay visible in final round");
+                    assert_eq!(*ev >> 64, k);
+                    assert!(((*ev >> 32) & 0xffff_ffff) < 4);
+                    assert_eq!(*ev & 0xffff_ffff, CONTENDED_ROUNDS);
+                }
+            }));
+        }
+        for h in wave2_handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(MapCollection::len(&*shared_pair), CONTENDED_KEYS as usize);
+        assert_eq!(MapCollection::len(&*shared_entry), CONTENDED_KEYS as usize);
+        for k in 0..CONTENDED_KEYS {
+            let pv = MapCollection::get(&*shared_pair, &k)
+                .expect("contended pair key must exist after join");
+            assert_eq!(pv >> 64, k);
+            assert!(((pv >> 32) & 0xffff_ffff) < 4);
+            assert_eq!(pv & 0xffff_ffff, CONTENDED_ROUNDS);
+
+            let ev = shared_entry
+                .get_ref(&k)
+                .expect("contended entry key must exist after join");
+            assert_eq!(*ev >> 64, k);
+            assert!(((*ev >> 32) & 0xffff_ffff) < 4);
+            assert_eq!(*ev & 0xffff_ffff, CONTENDED_ROUNDS);
+        }
     }
 }

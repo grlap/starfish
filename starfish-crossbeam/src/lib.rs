@@ -1,8 +1,8 @@
 //! Crossbeam-epoch memory reclamation for starfish collections.
 //!
 //! Provides `EpochGuard`, an implementation of the `Guard` trait that uses
-//! crossbeam-epoch for safe deferred destruction, and `EpochRef` for holding
-//! references protected by an epoch guard.
+//! crossbeam-epoch for safe deferred destruction, and the thread-bound
+//! `EpochRef` for holding references protected by an epoch guard.
 //!
 //! # Usage
 //!

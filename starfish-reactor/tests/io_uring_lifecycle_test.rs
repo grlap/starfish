@@ -18,8 +18,8 @@ use starfish_reactor::reactor::Reactor;
 
 /// 16 concurrent tasks, each writing then reading 8 chunks through a ring with
 /// SQ=2 / CQ=4: submission constantly outruns the ring, exercising the
-/// staged-retry (`EBUSY`/ring-full) and CQ-overflow-backlog paths that used to
-/// be the #54 use-after-free and the #60 lost-completion accounting hole.
+/// staged-retry (`EBUSY`/ring-full) and CQ-overflow-backlog paths that formerly
+/// caused a use-after-free and a lost-completion accounting hole.
 /// Correct data on every file proves no completion was lost or misdelivered.
 #[test]
 fn tiny_ring_concurrent_file_io_survives_backpressure() {
@@ -28,7 +28,7 @@ fn tiny_ring_concurrent_file_io_survives_backpressure() {
     const CHUNK_SIZE: usize = 4096;
 
     let create_options = UringIOManagerCreateOptions::new().with_queue_size(2);
-    let mut reactor = Reactor::try_new_with_io_manager(create_options).unwrap();
+    let reactor = Reactor::try_new_with_io_manager(create_options).unwrap();
 
     let mut results = Vec::new();
 
@@ -88,10 +88,10 @@ fn tiny_ring_concurrent_file_io_survives_backpressure() {
 /// A UDP receive with no sender must resolve as `TimedOut` via the reactor's
 /// timeout Treap -> `AsyncCancel` -> `ECANCELED` completion chain, and the
 /// reactor must then exit cleanly (no stuck `active_io`). Covers the
-/// previously untested timeout-cancellation path (#29 in the tracker's #73).
+/// timeout-cancellation gap tracked by issue `w-0c8a362a1223`.
 #[test]
 fn udp_recv_timeout_cancels_inflight_io_and_reactor_exits() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     let result = reactor.spawn_with_result(async {
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();

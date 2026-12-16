@@ -8,7 +8,7 @@ use completion_port_io_manager::{CompletionPortIOManager, CompletionPortIOManage
 pub mod completion_port_io_manager;
 pub mod io_file;
 pub mod io_network;
-pub mod io_wait_future;
+pub(crate) mod io_operation;
 pub mod iocp;
 pub mod pooling_io_manager;
 

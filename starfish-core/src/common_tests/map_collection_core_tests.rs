@@ -216,3 +216,58 @@ where
         assert!(val <= 7999, "key {} has out-of-range value {}", i, val);
     }
 }
+
+/// Race a single update with remove. No reinsert occurs until both return,
+/// so the successful remove must observe exactly the winning value.
+/// Keep the timeout outside the workers so a stuck operation fails the test.
+pub fn test_update_remove_with_timeout<M>(map: M)
+where
+    M: MapCollection<i32, i32> + Send + Sync + 'static,
+{
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(15);
+    let map = Arc::new(map);
+    let start = Arc::new(Barrier::new(2));
+    let (run_update, updates) = channel();
+    let (run_remove, removes) = channel();
+    let (updated, update_result) = channel();
+    let (removed, remove_result) = channel();
+    let updater = {
+        let map = map.clone();
+        let start = start.clone();
+        thread::spawn(move || {
+            for new_value in updates {
+                start.wait();
+                updated.send(map.update(7, new_value)).unwrap();
+            }
+        })
+    };
+    let remover = {
+        let map = map.clone();
+        thread::spawn(move || {
+            for () in removes {
+                start.wait();
+                removed.send(map.remove(&7)).unwrap();
+            }
+        })
+    };
+
+    for round in 0..128 {
+        let old = 2 * round;
+        let new = old + 1;
+        assert!(map.insert(7, old));
+        run_update.send(new).unwrap();
+        run_remove.send(()).unwrap();
+        let won = update_result.recv_timeout(LIMIT).expect("UPDATE stalled");
+        let value = remove_result.recv_timeout(LIMIT).expect("DELETE stalled");
+        assert_eq!(value, Some(if won { new } else { old }), "round {round}");
+        assert_eq!(map.get(&7), None);
+        assert_eq!(map.len(), 0);
+        assert!(!map.update(7, new), "UPDATE resurrected a removed key");
+    }
+    drop((run_update, run_remove));
+    updater.join().unwrap();
+    remover.join().unwrap();
+}

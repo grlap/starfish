@@ -10,7 +10,10 @@ Focus: Logic errors, edge cases, off-by-one errors, incorrect assumptions.
 4. **Concurrency bugs**: Data races, ordering issues, ABA problems, lost updates.
    - For atomic operations: is the memory ordering correct (Relaxed vs Acquire/Release vs SeqCst)?
    - For lock-free code: is the CAS loop correct? Can it livelock?
-5. **Resource leaks**: Opened handles/sockets not closed? Allocated memory not freed?
+5. **Resource leaks**: Can memory, descriptors or handles accumulate during normal
+   use, including timeouts and cancellation? Retention confined to terminal
+   reactor shutdown is informational under `starfish-reactor/docs/DESIGN.md` §4.
+   Check that the OS has released buffers before they are freed.
 6. **Off-by-one**: Loop bounds, slice indexing, fence-post errors.
 7. **Type confusion**: Incorrect casts, truncation (u64 → u32), sign issues.
 8. **Contract violations**: Does the code uphold the invariants documented in `//!` comments?

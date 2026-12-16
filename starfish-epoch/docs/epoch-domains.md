@@ -3,9 +3,148 @@
 Independent epoch namespaces with per-domain reclamation cadence, token-based pinning,
 and repin support.
 
-**Status:** NOT IMPLEMENTED
+**Status:** IN PROGRESS
 **Crate:** starfish-epoch
-**Key files:** src/epoch.rs, src/lib.rs
+**Key files:** src/epoch.rs, src/domain.rs, src/domain_guard.rs, src/registry.rs, src/token.rs, src/destruction.rs, src/deferred.rs, src/lib.rs
+
+### Implementation boundary
+
+Implemented (Phases 1–2 + Manual cadence):
+
+- `EpochDomain` + per-reactor `DomainCounter` (src/domain.rs); the old global
+  `Epoch` is a thin wrapper around the built-in **default domain** plus the
+  registry, with its static API unchanged.
+- `EpochToken` (src/token.rs) replaces `EpochGuard` (kept as a type alias),
+  holds its domain `Arc`, caches its counter pointer, and carries `repin`,
+  `defer_delete` (intrusive) and `defer_destroy` (non-intrusive).
+- `DomainRegistry` + `DomainHandle` + `Epoch::create_domain` (src/registry.rs)
+  with lazy join, close-on-drop bulk-free, and coordinator-shutdown
+  integration (`uninit_reactor` retires every joined domain; `uninit` closes
+  and drains domains whose handles outlive the lifecycle).
+- **Non-intrusive destruction bags** (src/destruction.rs) — an addition not in
+  the original proposal, required for `Guard::defer_destroy` (see the
+  deviations below).
+- Retired reactors are excluded through an out-of-band flag while their
+  counter slots remain published until coordinator-wide teardown; the active
+  epoch ring wraps per domain without breaking bag rotation; one `Epoch` is
+  reusable across coordinator lifecycles with different reactor counts.
+- Dynamic domains carry a process-unique coordinator lifecycle id; pinning
+  compares it with reactor TLS before indexing a counter slot, so equal
+  reactor indices in concurrently-live coordinators cannot alias owner-local
+  bag state. Per-reactor teardown filters its registry snapshot by the same
+  lifecycle id before retiring counters.
+
+Also implemented (Phase 4): `DomainGuard`/`DomainRef` (src/domain_guard.rs)
+bridging domains to `starfish_core::guard::Guard` — the trait's `pin` and
+`make_ref` are instance methods (`&self`) so the guard stored in a collection
+carries its domain; collections gained `with_guard` constructors.
+
+Not yet implemented:
+
+- Cadence policies beyond `Manual` (Periodic/Threshold/Flush) — w-74783e3dddbd.
+- Hot-add reactors / growable counter arrays (open question 1).
+
+### Deviations from the proposal (as implemented)
+
+- **`Arc<EpochDomain>` instead of raw domain pointers.** `EpochToken`,
+  `DomainHandle`, `DomainGuard`, and registry entries hold `Arc`s: collections
+  and tokens can outlive a carelessly dropped handle while `DomainGuard`
+  remains genuinely `Send + Sync`. Misuse degrades to a pin-after-close or
+  foreign-lifecycle panic, never a dangling pointer. Final memory is reclaimed
+  by `Drop for EpochDomain` at the last `Arc`.
+- **Lock-free registry (append-only segment chain), not the doc's
+  `Vec<AtomicPtr>` slab and not a `Mutex`.** Registry touchpoints
+  (`DomainHandle::drop`, coordinator-thread create/teardown) are synchronous
+  non-reactor contexts: an OS mutex could block a reactor and a cooperative
+  lock cannot be awaited there. Safe lock-free *removal* is avoided rather
+  than solved: deregistration only publishes a slot state
+  (live/retired/abandoned), and slot strong references are released solely at
+  exclusive lifecycle points — so snapshot readers clone `Arc`s with no
+  reclamation machinery. A handle drop that panics on live pins publishes
+  `abandoned` via an unwind guard, letting the exclusive sweep claim, drain,
+  and release the slot once the pins are provably gone. Registry operations
+  are rare and never on the pin path — tokens and guards hold the domain
+  `Arc` directly.
+- **Non-intrusive destruction bags.** `deferred_delete` immediately overwrites
+  the freed object's first 16 bytes and requires the value pre-dropped, which
+  is incompatible with `Guard::defer_destroy` (concurrent pinned readers must
+  keep traversing retired nodes). Each `DomainCounter` therefore also carries
+  three destruction bags of `(node, destroy fn)` entries in side memory,
+  reclaimed at the same hook points (first-pin observation, sole-pin repin,
+  and teardown/close drains). Type erasure stores the typed fn pointer in
+  fn-pointer-sized storage read back by a monomorphized invoker: no fn-pointer
+  transmute, no mismatched-signature call. Reactor-side catch-up detaches
+  callback batches, publishes the observed epoch, and finishes its old
+  intrusive-bag pass before invoking user code, so a callback may re-enter
+  pin/defer APIs without aliasing the counter bags or having new intrusive
+  garbage swept early. Terminal drains do not support callback re-entry. A
+  panic accumulator normally finishes all callbacks, counters, and registry
+  slots that the reclaim owner can exclusively drain before resuming the first
+  panic. If cleanup is already running during an existing unwind, the first
+  callback panic is reported to stderr on a best-effort basis and aborts the
+  process immediately without invoking later callbacks; continuing from
+  potentially corrupt destructor state is unsupported.
+- **F1 — shutdown reclaim correction (strengthened).** The original step
+  "reclaim all 3 garbage bags" at `uninit_reactor` is unsafe: a sibling
+  pinned at E may still reference this reactor's epoch-E garbage. The
+  implementation goes further and makes retirement **flag-only** (no bag
+  access at all): even an epoch-safe catch-up at retire time would race a
+  concurrent `DomainHandle::drop` on another thread — retirement holds no
+  pin, so it is invisible to the dropper's zero-pin scan, and both sides
+  would mutate the same bags. Bags are drained only under the pin-published
+  Dekker (pin/repin catch-up) or in exclusive contexts (coordinator `uninit`
+  for the close-winner, handle drop after a clean zero-pin close, last-Arc
+  `Drop for EpochDomain`); `uninit` and the handle drop arbitrate via the
+  single `closed` swap so exactly one side cleans up.
+- **F2 — `pin_count` is `AtomicU32`.** Handle drop reads pin counts
+  cross-thread; a plain field would be a data race. The owner remains the sole
+  writer (plain load+store increments); dynamic-domain pins publish with
+  SeqCst to pair with the close-side scan (Dekker handshake: pin publishes its
+  count then checks `closed`; close publishes `closed` then scans counts).
+- **F3 — handle drop asserts, never waits.** Waiting for pins can deadlock
+  against same-thread tokens. A live pin at `DomainHandle::drop` panics
+  *before* deregistration, deliberately leaking the domain (the registry keeps
+  its `Arc`) so protected memory is never freed; coordinator teardown later
+  reclaims it safely.
+- **Lazy-join race protocol.** `join` publishes the counter stamped with a
+  SeqCst-observed epoch and re-reads the domain epoch afterwards (SeqCst
+  scan/CAS in `try_bump`): a concurrent bump can be missed at most once, which
+  is harmless — reclamation needs two advances. New counters start at the
+  domain's *current* epoch, not 1.
+- **Bump-vs-close participation protocol.** `try_bump` publishes an active
+  participant before checking `closed`; the close winner publishes `closed`
+  before waiting for all active bumps. An overlapping scan/CAS completes
+  before the terminal drain, while a later bump returns false without reading
+  counters or advancing the epoch.
+- **Domains are lifecycle-scoped.** Coordinator teardown closes any domain
+  whose handle outlived the lifecycle (pending garbage drained); pinning a
+  closed domain panics and dropping its handle afterwards is a clean
+  deregistration. Each domain is stamped with a process-unique lifecycle id,
+  which `pin` checks before counter-slot access; cross-lifecycle pins are
+  rejected even when the foreign reactor has the same numeric index.
+  `uninit_reactor` likewise snapshots only domains stamped for its lifecycle,
+  avoiding stale live slots from a prior lifecycle's concurrent handle drop.
+- **Teardown drains bags but never frees domain memory.** Public read-side
+  operations (`try_bump`) are callable from any thread holding a shared
+  `Arc<EpochDomain>`, so the lifecycle-end sweep must not free counter or
+  slot-array storage (a concurrent reader could be scanning it — review
+  finding). Bags are drained (readers never touch bags); the memory itself is
+  reclaimed only by `Drop for EpochDomain` at the last `Arc`, which is
+  exclusive by definition. Default-target `DomainGuard`s may retain the
+  default domain's identity `Arc`, but cannot expose it or pin without
+  matching reactor TLS; the default domain keeps reclaiming its slots at
+  `uninit`, as its lifecycle reuse requires.
+- **Lock-free registry, monotonic `DomainId`s.** The registry is an
+  append-only atomic segment chain (no `Mutex`): deregistration only sets a
+  retired flag, and slot strong references are released solely at exclusive
+  lifecycle points, so snapshot readers can clone `Arc`s without any
+  reclamation machinery. `DomainId`s are never reused (monotonic), so an id
+  can never denote two domains within one `Epoch`; `Arc::ptr_eq` remains the
+  authoritative identity test.
+
+The remaining sections keep the original proposal text for the parts not yet
+implemented (cadences, Guard integration); where they conflict with the
+deviations above, the deviations are authoritative.
 
 ---
 
@@ -86,6 +225,7 @@ pub struct EpochDomain {
 /// Same 3-state model as today's EpochCounter, but scoped to one domain.
 struct DomainCounter {
     local_epoch: AtomicU32,
+    retired: AtomicBool,
     pin_count: u32,
     generations: EpochGenerations,   // reuse existing 3-bag implementation
 }
@@ -93,6 +233,10 @@ struct DomainCounter {
 
 Each reactor gets a `DomainCounter` when it **joins** a domain (not at domain creation).
 Reactors that never touch a domain have no overhead for it.
+
+As in the shipped default domain, active epochs use the ring
+`0..=u32::MAX - 1` and skip `u32::MAX`. That ring has a length divisible by
+three, so `epoch % 3` garbage-bag rotation remains continuous across wraparound.
 
 ### Relationship to existing Epoch
 
@@ -171,7 +315,7 @@ impl EpochDomain {
     /// Join this reactor to the domain. Allocates a DomainCounter.
     /// Idempotent — joining twice returns the existing counter.
     pub fn join(&self) -> &mut DomainCounter {
-        let idx = Reactor::local_instance().reactor_index();
+        let idx = Reactor::with_local(Reactor::reactor_index);
         let slot = &self.counters[idx];
         let ptr = slot.load(Ordering::Acquire);
         if !ptr.is_null() {
@@ -299,7 +443,8 @@ impl EpochToken {
     pub unsafe fn defer_delete<T>(&self, object: *mut T) {
         let counter = DomainCounter::local_instance(self.domain);
         let layout = Layout::new::<T>();
-        counter.generations.defer(self.epoch_index, object as *mut u8, layout);
+        let local = counter.local_epoch.load(Ordering::Relaxed);
+        counter.generations.defer(local, object as *mut u8, layout);
     }
 
     /// Repin: re-observe the domain's global epoch.
@@ -316,15 +461,14 @@ impl EpochToken {
             .current_epoch_index
             .load(Ordering::Acquire);
 
-        if global != self.epoch_index {
-            // Reclaim stale garbage bags between old and new epoch.
-            if counter.pin_count == 1 {
-                // Outermost pin — safe to advance local_epoch.
-                counter.generations.reclaim(self.epoch_index, global);
-                counter.local_epoch.store(global, Ordering::Release);
-            }
-            self.epoch_index = global;
+        let local = counter.local_epoch.load(Ordering::Relaxed);
+        // The sole remaining pin may advance reactor-local state even when
+        // this token already observed `global` while it was nested.
+        if counter.pin_count == 1 && global != local {
+            counter.generations.reclaim(local, global);
+            counter.local_epoch.store(global, Ordering::Release);
         }
+        self.epoch_index = global;
         prev
     }
 }
@@ -369,8 +513,8 @@ After `repin()`:
 
 Without repin, a long-running scan holds its epoch for the entire duration. Other
 reactors can bump the global epoch, but *this* reactor's `local_epoch` won't advance
-until it unpins. That blocks `bump_epoch()` for the entire domain once `min_local_epoch`
-falls behind.
+until it unpins. That blocks `bump_epoch()` for the entire domain once any live
+reactor stops observing the current global epoch.
 
 With repin, the scan periodically re-observes the global epoch:
 
@@ -396,11 +540,12 @@ earlier epoch. Only the outermost pin (`pin_count == 1`) triggers reclamation.
 
 ```
 let outer = domain.pin();       // pin_count = 1, epoch = 10
-let inner = domain.pin();       // pin_count = 2, epoch = 10
-inner.repin();                  // epoch_index = 12, but local_epoch stays 10
-drop(inner);                    // pin_count = 1
-outer.repin();                  // epoch_index = 12, local_epoch → 12, reclaim
-drop(outer);                    // pin_count = 0
+let mut inner = domain.pin();   // pin_count = 2, epoch = 10
+inner.repin();                  // inner sees 12, but local_epoch stays 10
+drop(outer);                    // inner is now the sole pin
+inner.repin();                  // local_epoch → 12 and stale bags reclaim,
+                                // even though inner already observed 12
+drop(inner);                    // pin_count = 0
 ```
 
 ---
@@ -431,15 +576,16 @@ impl Guard for DomainGuard {
 }
 ```
 
-**Problem:** `Guard::pin()` is `fn pin() -> Self::ReadGuard` — a static method with no
-`&self` or domain parameter. There's no way to know *which* domain to pin.
+**Resolved prerequisite:** `Guard::pin()` and `Guard::make_ref()` are now instance methods, so
+the guard stored in a collection supplies the domain context. `DomainGuard` remains to be
+implemented.
 
 ### Option B: Guard trait gets domain context
 
 Add a method that provides domain context from the guard stored in the collection:
 
 ```rust
-pub trait Guard: Sized + Default + Send + Sync {
+pub trait Guard: Sized + Send + Sync {
     type GuardedRef<'a, T: 'a>: Deref<Target = T>;
     type ReadGuard: Sized;
 
@@ -449,7 +595,7 @@ pub trait Guard: Sized + Default + Send + Sync {
     fn pin(&self) -> Self::ReadGuard;  // &self instead of no-self
 
     unsafe fn defer_destroy<N>(&self, node: *mut N, dealloc: unsafe fn(*mut N));
-    unsafe fn make_ref<'a, T: 'a>(ptr: *const T) -> Self::GuardedRef<'a, T>;
+    unsafe fn make_ref<'a, T: 'a>(&self, ptr: *const T) -> Self::GuardedRef<'a, T>;
 }
 ```
 
@@ -476,9 +622,10 @@ impl Guard for DomainGuard {
 }
 ```
 
-**This is the recommended approach.** The change from `fn pin()` to `fn pin(&self)` is
-backwards compatible for callers that already have access to the guard (collections do).
-`SortedCollection` trait methods already have `&self` access to the stored guard.
+**This is the selected approach.** The change from `fn pin()` to `fn pin(&self)` has landed,
+as has the equivalent `make_ref(&self, ...)` change. `Guard` no longer requires `Default`;
+only collection constructors that synthesize a guard add `G: Default`, while `with_guard`
+accepts a domain-bound guard with no meaningful default.
 
 **Migration:** `EpochGuard` (crossbeam) and `DeferredGuard` add `&self` parameter but
 ignore it — their `pin()` implementations are global, not instance-scoped.
@@ -491,34 +638,49 @@ Domains are dynamic, but the registry itself is initialized with the Coordinator
 
 ```rust
 impl CooperativeInitializer for Epoch {
-    fn init(&self) {
+    fn init(&self, coordinator: &Coordinator) {
         // Initialize default domain counters (as today).
         // Initialize domain registry.
     }
 
-    fn init_reactor(&self, reactor: &Reactor) {
+    unsafe fn init_reactor(&self, reactor: &Reactor) {
         // Set up default domain's counter for this reactor (as today).
         // Dynamic domains are joined lazily — no per-reactor init needed.
     }
 
-    fn uninit_reactor(&self, reactor: &Reactor) {
-        // Tear down default domain's counter (as today).
-        // Tear down ALL domain counters for this reactor:
-        //   iterate registry, null out this reactor's slot, free DomainCounter.
+    unsafe fn uninit_reactor(&self, reactor: &Reactor) {
+        // Retire the default domain's counter via its atomic retired flag.
+        // Retire ALL domain counters for this reactor the same way.
+    }
+
+    unsafe fn uninit(&self, coordinator: &Coordinator) {
+        // After every reactor thread has joined, reclaim each domain's
+        // counters and slot array exactly once.
     }
 }
 ```
 
 ### Reactor shutdown and dynamic domains
 
-When a reactor shuts down (`uninit_reactor`), it must leave all domains it joined.
-The registry provides an iterator over active domains. For each domain with a non-null
-counter slot for this reactor:
+Before `uninit_reactor`, terminal reactor cancellation drains scheduler-owned
+active, delayed, I/O, and parked tasks while their initializer TLS remains
+installed. When the hook then runs, it must retire the reactor from every domain
+it joined without freeing or unpublishing any counter that a sibling can still
+inspect. The registry provides an iterator over active domains. For each domain
+with a non-null counter slot for this reactor:
 
-1. Assert `pin_count == 0` (reactor shouldn't shut down while pinned).
+1. Assert `pin_count == 0` as a backstop for pins that survived terminal task
+   cancellation (for example, a forgotten guard).
 2. Reclaim all 3 garbage bags.
-3. Null out the counter slot (Release ordering).
-4. Dealloc the `DomainCounter`.
+3. Store `true` in the counter's separate atomic `retired` flag (Release ordering)
+   so the retired reactor does not constrain advancement without consuming an epoch
+   value.
+4. Leave the counter pointer allocated and published.
+
+Only coordinator-wide teardown, after every reactor thread has joined and every
+per-reactor hook has completed, may null the slots and deallocate their counters. This
+matches the current default-domain shutdown invariant and avoids both stale-minimum
+reclamation stalls and cross-reactor reads of freed counters.
 
 ---
 
@@ -575,46 +737,65 @@ drop(token);
 
 ## Phased Implementation
 
-### Phase 1: EpochDomain + EpochToken (core)
+The existing single global domain already supports `EpochGuard::repin()` with
+single-reactor and nested-pin coverage. The dynamic-domain types and registry below
+remain unimplemented.
+
+### Phase 1: EpochDomain + EpochToken (core) — DONE
 
 Extract `EpochDomain` and `DomainCounter` from the existing `Epoch` and `EpochCounter`.
 The existing `Epoch` becomes a wrapper around a default `EpochDomain`. Introduce
 `EpochToken` with `repin()`. All existing tests pass unchanged.
 
-- Refactor `Epoch` → `EpochDomain` + thin `Epoch` wrapper
-- Rename `EpochGuard` → `EpochToken`, keep type alias
-- Implement `repin()` on `EpochToken`
-- Add tests for repin (single reactor, nested pins)
+- [x] Refactor `Epoch` → `EpochDomain` + thin `Epoch` wrapper
+- [x] Rename `EpochGuard` → `EpochToken`, keep type alias
+- [x] Implement equivalent `repin()` behavior on the existing `EpochGuard`
+- [x] Add tests for repin (single reactor, nested pins)
+- [x] Carry that behavior into `EpochToken`
+- [x] Non-intrusive destruction bags + `EpochToken::defer_destroy` (addition;
+      see deviations)
 
-### Phase 2: Domain Registry + Dynamic Domains
+### Phase 2: Domain Registry + Dynamic Domains — DONE
 
 Add `DomainRegistry`, `DomainHandle`, `Epoch::create_domain()`. Implement lazy
 `join()` and reactor shutdown cleanup.
 
-- `DomainRegistry` with atomic slab
-- `DomainHandle` with RAII drop (bulk-free)
-- `uninit_reactor` iterates all domains
-- Tests: create/destroy domains, multi-reactor join/leave
+- [x] `DomainRegistry` (lock-free append-only segment chain; see deviations)
+- [x] `DomainHandle` with RAII drop (zero-pin assert + bulk-free)
+- [x] `uninit_reactor` retires the reactor in every lifecycle-owned domain
+      (flag-only; no bag access)
+- [x] Tests: create/destroy domains, cross-domain independence, late join,
+      lifecycle-surviving handles, panic paths
 
-### Phase 3: Cadence Policies
+### Phase 3: Cadence Policies — Manual only (rest: w-74783e3dddbd)
 
 Implement `Cadence` enum and integrate each variant:
 
-- `Manual`: already works (explicit `domain.bump()`)
-- `Threshold`: inline check in `defer()`
-- `Periodic`: reactor timer registration on join
-- `Flush`: skip bump, bulk-free on drop
-- Tests: each cadence variant, memory pressure scenarios
+- [x] `Manual`: explicit `try_bump()` (`#[non_exhaustive]` enum ships with
+      only this variant)
+- [ ] `Threshold`: inline check in `defer()`
+- [ ] `Periodic`: reactor timer registration on join
+- [ ] `Flush`: skip bump, bulk-free on drop
+- [ ] Tests: each cadence variant, memory pressure scenarios
 
 ### Phase 4: Guard Trait Integration
 
-Change `Guard::pin()` from associated function to `&self` method. Add `DomainGuard`.
-Update all collection call sites.
+Add `DomainGuard` on top of the completed instance-method Guard migration.
 
-- `Guard::pin()` signature change + migration
-- `DomainGuard` implementation
-- Update `SortedCollection`, `SkipList`, `SortedList` call sites
-- Tests: collections with `DomainGuard`
+- [x] `Guard::pin()` and `Guard::make_ref()` instance-method migration
+- [x] Remove the trait-wide `Default` bound; retain it only on default constructors
+- [x] Update collection call sites to use the stored guard instance
+- [x] `DomainGuard` implementation (src/domain_guard.rs: `DomainGuard` +
+      `DomainRef`; `Default` binds once through TLS to a shared default-domain
+      `Arc` plus lifecycle id and rejects concurrent foreign coordinators or a
+      later lifecycle reusing the same `Epoch` before traversal;
+      `DomainGuard::new(&handle)` binds a dynamic domain)
+- [x] Tests: collections with `DomainGuard`
+      (tests/domain_guard_test.rs: overlapping cross-reactor reads, deletes,
+      inserts and reclamation bumps; two-coordinator default-target rejection;
+      guarded-ref domain isolation; custom clone/off-reactor/closed-domain
+      paths; plain-thread fail-fast; static Send/Sync/!Send assertions in the
+      module tests)
 
 ---
 
@@ -633,6 +814,6 @@ Update all collection call sites.
    `DomainHandle::drop()`, all bags are drained regardless of epoch. Should Flush
    domains skip the epoch tagging entirely and use a simpler append-only list?
 
-4. **make_ref and domains** — `Guard::make_ref` is currently a static method (no `&self`).
-   Does it need domain context? For `DomainGuard`, `make_ref` would need to pin the
-   domain to protect the reference. This may require the same `&self` change as `pin()`.
+4. **make_ref and domains** — `Guard::make_ref` now receives `&self`, so it can use the same
+   domain context as `pin()`. The remaining question is whether `DomainGuard::make_ref`
+   should require an already-active domain token or acquire protection itself.

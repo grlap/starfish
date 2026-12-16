@@ -2,6 +2,16 @@
 
 Async TLS/SSL support for the Starfish reactor using rustls.
 
+`TlsClient::new_with_timeout` and `TlsServer::new_with_timeout` apply one
+deadline across all handshake reads, writes and flushes. Pass
+`IOTimeout::Duration` for a monotonic budget or `IOTimeout::at_time`
+for a wall-clock deadline. A TLS reader delivers buffered plaintext first,
+even with a zero or expired timeout. If it needs more ciphertext, an
+expired budget returns `TimedOut` before any transport read. A zero
+timeout therefore cannot poll the socket for new TLS records.
+After the buffered data, a peer's `close_notify`
+returns EOF and a bare transport close returns `io::ErrorKind::UnexpectedEof`.
+
 ## Overview
 
 `starfish-tls` provides TLS client and server wrappers that integrate with the `starfish-reactor` async I/O system. It uses rustls (a pure-Rust TLS implementation) for cryptographic operations, requiring no OpenSSL dependency.
@@ -10,230 +20,217 @@ Async TLS/SSL support for the Starfish reactor using rustls.
 
 - **Async TLS client** - Wrap any async stream with TLS encryption
 - **Async TLS server** - Accept TLS connections with custom certificates
-- **Timeout support** - All operations support optional timeouts
-- **Pure Rust** - Uses rustls with AWS-LC-RS cryptography
+- **Timeout support** - Set deadlines for handshake, read, write, flush and write shutdown
+- **Crypto provider** - Uses rustls with AWS-LC-RS by default
 - **Stream-agnostic** - Works with any type implementing AsyncRead + AsyncWrite
 
 ## Quick Start
 
-### TLS Client
+### TLS client
 
-```rust
-use starfish_reactor::cooperative_io::tcp_stream::TcpStream;
-use starfish_reactor::cooperative_io::async_read::AsyncReadExtension;
-use starfish_reactor::cooperative_io::async_write::AsyncWriteExtension;
-use starfish_tls::tls_client::TlsClient;
+For a standalone client in `examples/tls-client/` inside the RustCoroutines
+checkout, save this as `Cargo.toml`. Adjust the three paths if you move it.
+The empty workspace table keeps the example independent of the parent workspace.
+
+```toml
+[package]
+name = "tls-client"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+starfish-core = { path = "../../starfish-core" }
+starfish-reactor = { path = "../../starfish-reactor" }
+starfish-tls = { path = "../../starfish-tls" }
+rustls = "0.23"
+webpki-roots = "0.26"
+```
+
+Save the following as `src/main.rs` and run `cargo check` in the client directory.
+Resolve the hostname before running the reactor because `to_socket_addrs`
+can block. Pass the resulting socket address to TCP and the original DNS
+name to TLS for certificate verification. The example tries the first
+address and prints the first response chunk.
+
+```no_run
+use std::{error::Error, io, net::ToSocketAddrs};
 use rustls::{ClientConfig, RootCertStore};
-use std::sync::Arc;
-
-// Create TLS config with root certificates
-let root_store = RootCertStore {
-    roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+use starfish_core::preemptive_synchronization::future_extension::FutureExtension;
+use starfish_reactor::{
+    cooperative_io::{
+        async_read::AsyncReadExtension,
+        async_write::{AsyncWrite, AsyncWriteExtension},
+        tcp_stream::TcpStream,
+    },
+    reactor::Reactor,
 };
-let config = ClientConfig::builder()
-    .with_root_certificates(root_store)
+use starfish_tls::tls_client::TlsClient;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let host = "example.com";
+    let addr = (host, 443).to_socket_addrs()?.next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, host))?;
+    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() };
+    let config = ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
     .with_no_client_auth();
 
-// Connect TCP stream
-let tcp_stream = TcpStream::connect("example.com:443".parse().unwrap()).await?;
-
-// Wrap with TLS (handshake happens automatically)
-let mut tls_client = TlsClient::new(tcp_stream, config, "example.com").await?;
-
-// Send HTTP request
-tls_client.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await?;
-tls_client.flush().await?;
-
-// Read response
-let mut buf = vec![0u8; 4096];
-let n = tls_client.read(&mut buf).await?;
-println!("Response: {}", String::from_utf8_lossy(&buf[..n]));
-
-// Close connection
-tls_client.close().await?;
+    let reactor = Reactor::new();
+    let response = reactor.spawn_with_result(async move {
+        let stream = TcpStream::connect(addr).await?;
+        let mut tls = TlsClient::new(stream, config, host).await?;
+        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        tls.write_all(request.as_bytes()).await?;
+        tls.flush().await?;
+        let mut buf = [0; 4096];
+        let n = tls.read(&mut buf).await?;
+        println!("{}", String::from_utf8_lossy(&buf[..n]));
+        tls.close().await?;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    reactor.run();
+    response.unwrap_result()
+}
 ```
 
-### TLS Server
+### TLS server
 
-```rust
-use starfish_reactor::cooperative_io::tcp_listener::TcpListener;
-use starfish_reactor::cooperative_io::async_read::AsyncReadExtension;
-use starfish_reactor::cooperative_io::async_write::AsyncWriteExtension;
+Call this helper inside a reactor task with a configured `rustls::ServerConfig`.
+It accepts one local connection and echoes one chunk.
+
+```no_run
+use starfish_reactor::cooperative_io::{
+    async_read::AsyncReadExtension,
+    async_write::{AsyncWrite, AsyncWriteExtension},
+    tcp_listener::TcpListener,
+};
 use starfish_tls::tls_server::TlsServer;
-use rustls::ServerConfig;
-use rustls::pki_types::PrivateKeyDer;
-use std::sync::Arc;
 
-// Load certificate and private key
-let certs = load_certs("server.crt")?;
-let key = load_private_key("server.key")?;
-
-// Create server config
-let config = ServerConfig::builder()
-    .with_no_client_auth()
-    .with_single_cert(certs, key)?;
-
-// Accept TCP connection
-let mut listener = TcpListener::bind("0.0.0.0:8443").await?;
-let tcp_stream = listener.accept().await?;
-
-// Wrap with TLS (handshake happens automatically)
-let mut tls_server = TlsServer::new(tcp_stream, config).await?;
-
-// Read request
-let mut buf = vec![0u8; 1024];
-let n = tls_server.read(&mut buf).await?;
-
-// Send response
-tls_server.write_all(b"HTTP/1.1 200 OK\r\n\r\nHello, TLS!").await?;
-tls_server.close().await?;
+async fn echo_once(config: rustls::ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let mut listener = TcpListener::bind("127.0.0.1:8443").await?;
+    let (stream, _) = listener.accept().await?;
+    let mut tls = TlsServer::new(stream, config).await?;
+    let mut buf = [0; 1024];
+    let n = tls.read(&mut buf).await?;
+    tls.write_all(&buf[..n]).await?;
+    tls.close().await?;
+    Ok(())
+}
 ```
 
-### Self-Signed Certificates (Testing)
+### Self-signed certificates in tests
+
+Append this section to the standalone client's `Cargo.toml`.
+
+```toml
+[dev-dependencies]
+rcgen = "0.13"
+```
+
+Save the code below as `examples/local_identity.rs` in the client project
+and run `cargo run --example local_identity` there. It creates both TLS
+configurations locally and exits without opening a socket.
+
+Give the server its private key and add just the certificate to the
+client's trust store. Use
+`"localhost"` as the name in `TlsClient::new`, even when TCP connects to
+`127.0.0.1`. A mismatched name or an untrusted issuer fails the handshake
+with `TlsError::Tls(rustls::Error::InvalidCertificate(_))`.
 
 ```rust
-use rcgen::{CertificateParams, KeyPair};
-use rustls::pki_types::PrivateKeyDer;
-use starfish_tls::accept_any_server_cert_verifier::AcceptAnyServerCertVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
 
-// Generate self-signed certificate
-let mut params = CertificateParams::new(vec!["localhost".to_string()])?;
-let key_pair = KeyPair::generate()?;
-let cert = params.self_signed(&key_pair)?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let cert = identity.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _server_config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())?;
 
-// Server config with self-signed cert
-let key_der = PrivateKeyDer::from_pem(
-    rustls::pki_types::pem::SectionKind::PrivateKey,
-    key_pair.serialize_der(),
-)?;
-let server_config = ServerConfig::builder()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.der().to_owned()], key_der)?;
-
-// Client config that accepts any certificate (testing only!)
-let mut client_config = ClientConfig::builder()
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth();
-client_config
-    .dangerous()
-    .set_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier));
+    let mut roots = RootCertStore::empty();
+    roots.add(cert)?;
+    let _client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(())
+}
 ```
+
+### Migration
+
+The default build no longer exports
+`accept_any_server_cert_verifier::AcceptAnyServerCertVerifier`. The deprecated
+module remains behind the non-default `dangerous-insecure-testing` feature
+for compatibility. Its verifier disables certificate and signature checks.
+Migrate tests to a local trust store as shown above.
+
+If you previously downcast the inner error of `TlsError::Io` to inspect
+a rustls handshake failure, match `TlsError::Tls(error)` directly.
+Transport errors, handshake timeouts and unexpected transport EOF still
+use `TlsError::Io`.
 
 ## Modules
 
 | Module | Description |
 |--------|-------------|
-| `tls_client` | TLS client wrapper with async handshake and stream I/O |
-| `tls_server` | TLS server wrapper with async handshake and stream I/O |
-| `error` | Typed error enum for TLS connection failures |
-| `accept_any_server_cert_verifier` | Certificate verifier that accepts any cert (testing only) |
+| `tls_client` | `TlsClient<S>` wraps a stream and checks the peer using the supplied client configuration |
+| `tls_server` | `TlsServer<S>` accepts a stream with the supplied server configuration |
+| `error` | `TlsError` distinguishes invalid server names, rustls errors and transport errors during setup |
 
-## Core Types
-
-### TlsClient<S>
-
-A TLS client wrapper for any async stream.
-
-```rust
-pub struct TlsClient<S> {
-    connection: ClientConnection,
-    stream: S,
-}
-
-impl<S: AsyncRead + AsyncWrite> TlsClient<S> {
-    /// Create a new TLS client with automatic handshake
-    pub async fn new(
-        stream: S,
-        config: ClientConfig,
-        server_name: impl Into<String>,
-    ) -> Result<Self, TlsError>;
-}
-
-// Implements AsyncRead and AsyncWrite
-impl<S: AsyncRead + AsyncWrite> AsyncRead for TlsClient<S> { ... }
-impl<S: AsyncRead + AsyncWrite> AsyncWrite for TlsClient<S> { ... }
-
-// Connection metadata (available after handshake)
-impl<S> TlsClient<S> {
-    pub fn protocol_version(&self) -> Option<ProtocolVersion>;
-    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite>;
-    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]>;
-    pub fn alpn_protocol(&self) -> Option<&[u8]>;
-}
-```
-
-### TlsServer<S>
-
-A TLS server wrapper for any async stream.
-
-```rust
-pub struct TlsServer<S> {
-    connection: ServerConnection,
-    stream: S,
-}
-
-impl<S: AsyncRead + AsyncWrite> TlsServer<S> {
-    /// Create a new TLS server with automatic handshake
-    pub async fn new(
-        stream: S,
-        config: ServerConfig,
-    ) -> Result<Self, TlsError>;
-}
-
-// Implements AsyncRead and AsyncWrite
-impl<S: AsyncRead + AsyncWrite> AsyncRead for TlsServer<S> { ... }
-impl<S: AsyncRead + AsyncWrite> AsyncWrite for TlsServer<S> { ... }
-
-// Connection metadata (available after handshake)
-impl<S> TlsServer<S> {
-    pub fn protocol_version(&self) -> Option<ProtocolVersion>;
-    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite>;
-    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]>;
-    pub fn alpn_protocol(&self) -> Option<&[u8]>;
-}
-```
-
-### AcceptAnyServerCertVerifier
-
-A certificate verifier that accepts any server certificate. **For testing only!**
-
-```rust
-use starfish_tls::accept_any_server_cert_verifier::AcceptAnyServerCertVerifier;
-
-// WARNING: This disables certificate verification!
-// Only use for testing with self-signed certificates.
-config.dangerous()
-    .set_certificate_verifier(Arc::new(AcceptAnyServerCertVerifier));
-```
+Both wrappers expose `protocol_version()`, `negotiated_cipher_suite()`,
+`peer_certificates()` and `alpn_protocol()` after the handshake.
 
 ## AsyncRead/AsyncWrite Traits
 
-Both `TlsClient` and `TlsServer` implement the starfish-reactor async traits:
+`AsyncWrite::close()` has no deadline. It can wait indefinitely for the
+transport to flush `close_notify` and leaves the transport open.
+For a staged close, call `AsyncWrite::shutdown_write_with_timeout` with
+`Some(IOTimeout::Duration(...))`. Both TLS
+wrappers send `close_notify`, flush it and forward write shutdown to the
+transport. The alert, partial writes, flush and half-close share one deadline.
+On TCP you can continue reading until the peer closes its side.
+After a successful close or write shutdown, `flush()` succeeds without
+another transport call. New writes fail with `BrokenPipe`.
+If the transport refuses the half-close with `Unsupported` after flushing
+`close_notify`, shutdown returns that error. The TLS close remains complete.
+You can still call `flush()` or `close()` without resending the alert.
+If the budget expires before TLS queues the alert or after the alert flush
+and before TCP half-close, shutdown returns `TimedOut` with the
+`WriteShutdownDeadlineElapsed` payload. Retry shutdown with a fresh budget.
+The first case still needs the alert. The second retries only the half-close.
+A plain `TimedOut` gives no such guarantee.
+An already expired deadline returns `TimedOut` before accepting plaintext,
+queuing an alert or draining ciphertext. You can then supply a fresh deadline.
+If the last ciphertext write consumes the budget, the transport still
+receives the original deadline for its final flush. TCP has no buffered
+output to flush. A buffered transport can still report a timeout.
+Once a transport write or flush begins, an error or cancellation disables
+further output (`BrokenPipe`). Drop the stream. This also applies when
+rustls had no new ciphertext to flush. A custom transport can still have
+buffered data whose delivery the wrapper cannot confirm.
 
-```rust
-// Read with optional timeout
-async fn read_with_timeout(
-    &mut self,
-    buf: &mut [u8],
-    timeout: &Option<IOTimeout>,
-) -> io::Result<usize>;
+On either wrapper, `has_buffered_input()` checks for plaintext, unread
+ciphertext, an incomplete TLS record, EOF or a TLS input failure without
+consuming bytes. Small reads drain authenticated plaintext before feeding
+more buffered ciphertext to rustls. An incomplete
+record still needs more input. If rustls rejects ciphertext or reports a fatal
+packet error, reads return any earlier authenticated plaintext before
+reporting the error. Further reads fail locally. A writer also reports any fatal
+packet error retained by rustls before accepting data. Use `get_ref()` for
+separate transport checks.
 
-// Write with optional timeout
-async fn write_with_timeout(
-    &mut self,
-    buf: &[u8],
-    timeout: &Option<IOTimeout>,
-) -> io::Result<usize>;
-
-// Flush with optional timeout
-async fn flush_with_timeout(
-    &mut self,
-    timeout: &Option<IOTimeout>,
-) -> io::Result<()>;
-
-// Close the TLS connection (sends close_notify)
-async fn close(&mut self) -> io::Result<()>;
-```
+Both wrappers implement `AsyncRead` and `AsyncWrite`. Reading into an empty
+buffer returns `Ok(0)` immediately, even with an expired timeout. This leaves
+buffered input and any pending failure for the next nonempty read.
 
 Extension traits provide convenience methods:
 - `read()` - Read without timeout
@@ -251,17 +248,6 @@ The TLS handshake is performed automatically during `TlsClient::new()` or `TlsSe
 4. Establishes encrypted channel
 
 If the handshake fails, the constructor returns an error.
-
-## Dependencies
-
-```toml
-[dependencies]
-rustls = "0.23"           # TLS implementation
-rustls-pemfile = "2.2"    # PEM file parsing
-webpki-roots = "0.26"     # Root CA certificates
-rcgen = "0.13"            # Certificate generation (for testing)
-starfish-reactor = "0.1"  # Async I/O reactor
-```
 
 ## Related Crates
 

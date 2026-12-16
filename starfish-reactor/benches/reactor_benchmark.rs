@@ -21,14 +21,16 @@ fn fibonacci(n: u64) -> u64 {
 }
 
 async fn fibonacci_spawn_local(n: u64) -> u64 {
-    let local_reactor = Reactor::local_instance();
-
     match n {
         0 => 1,
         1 => 1,
         n => {
-            let result_future_1 = local_reactor.spawn_with_result(fibonacci_spawn_local(n - 1));
-            let result_future_2 = local_reactor.spawn_with_result(fibonacci_spawn_local(n - 2));
+            let (result_future_1, result_future_2) = Reactor::with_local(|reactor| {
+                (
+                    reactor.spawn_with_result(fibonacci_spawn_local(n - 1)),
+                    reactor.spawn_with_result(fibonacci_spawn_local(n - 2)),
+                )
+            });
 
             let n_1 = result_future_1.await;
             let n_2 = result_future_2.await;
@@ -44,11 +46,9 @@ fn fibonacci_spawn_external(n: u64) -> impl Future<Output = u64> + Send {
             0 => 1,
             1 => 1,
             n => {
-                let result_future_1 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_1 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external(n - 1));
-                let result_future_2 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_2 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external(n - 2));
 
                 let n_1 = result_future_1.await;
@@ -66,11 +66,9 @@ fn fibonacci_spawn_external_box_pin(n: u64) -> impl Future<Output = u64> + Send 
             0 => 1,
             1 => 1,
             n => {
-                let result_future_1 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_1 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external_box_pin(n - 1));
-                let result_future_2 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_2 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external_box_pin(n - 2));
 
                 let n_1 = Box::pin(result_future_1).await;
@@ -82,7 +80,7 @@ fn fibonacci_spawn_external_box_pin(n: u64) -> impl Future<Output = u64> + Send 
 }
 
 fn fibonacci_spawn_local_benchmark(n: u64) {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     _ = reactor.spawn_with_result(fibonacci_spawn_local(n));
 
@@ -255,8 +253,7 @@ fn cross_reactor_benchmark(c: &mut Criterion) {
                     let current = if remaining.is_multiple_of(2) { 0 } else { 1 };
                     let next = 1 - current;
 
-                    let handle = Coordinator::instance()
-                        .reactor_instance(next)
+                    let handle = Coordinator::reactor(next)
                         .spawn_external_with_result(pingpong(remaining - 1, done_event));
 
                     Box::pin(handle).await;
@@ -295,14 +292,9 @@ fn cross_reactor_benchmark(c: &mut Criterion) {
                     }
 
                     let next_reactor = (current_reactor + 1) % 4;
-                    let handle = Coordinator::instance()
-                        .reactor_instance(next_reactor)
-                        .spawn_external_with_result(chain_step(
-                            next_reactor,
-                            remaining - 1,
-                            completed,
-                            done_event,
-                        ));
+                    let handle = Coordinator::reactor(next_reactor).spawn_external_with_result(
+                        chain_step(next_reactor, remaining - 1, completed, done_event),
+                    );
 
                     Box::pin(handle).await;
                 })

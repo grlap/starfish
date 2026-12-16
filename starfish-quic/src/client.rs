@@ -1,13 +1,15 @@
 //! QUIC client — initiates connections to a remote QUIC server.
+//! The local receive windows in [`QuicClientConfig`] determine both
+//! advertised transport parameters and read-driven credit replenishment.
 //!
 //! [`QuicClient`] handles connection setup including UDP socket binding,
-//! TLS configuration, and Initial packet exchange.
+//! TLS configuration, and Initial packet exchange. Windows clients request
+//! extra UDP receive capacity at bind time, before sending the Initial.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use rustls::ClientConfig;
-use starfish_reactor::cooperative_io::udp_socket::UdpSocket;
 
 use crate::connection::{
     QuicConnection, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_INITIAL_MAX_DATA,
@@ -24,6 +26,16 @@ pub struct QuicClientConfig {
     pub tls_config: ClientConfig,
     /// Connection ID length (default: 8 bytes).
     pub cid_len: u8,
+    /// Connection receive window in bytes (default 75 MiB, positive QUIC varint).
+    /// A smaller aggregate window bounds unread data more tightly but lets
+    /// idle streams consume the credit needed by other streams.
+    pub initial_max_data: u64,
+    /// Receive window in bytes for each stream direction we can read
+    /// (default 256 KiB, positive QUIC varint).
+    /// A larger window still permits only 1,024 disjoint ranges per stream
+    /// and 16,384 per connection. Heavy reordering can exhaust this storage
+    /// and close the connection before it runs out of byte credit.
+    pub initial_max_stream_data: u64,
     peer_transport_parameter_cache:
         Arc<Mutex<std::collections::HashMap<String, packet::PeerTransportParameters>>>,
     token_cache: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -35,6 +47,8 @@ impl QuicClientConfig {
         Self {
             tls_config,
             cid_len: 8,
+            initial_max_data: DEFAULT_INITIAL_MAX_DATA,
+            initial_max_stream_data: DEFAULT_INITIAL_MAX_STREAM_DATA,
             peer_transport_parameter_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
             token_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
@@ -85,7 +99,12 @@ impl QuicClient {
         } else {
             "[::]:0".parse().unwrap()
         };
-        let socket = UdpSocket::bind(bind_addr).await?;
+        let socket = crate::connection::bind_udp_socket(
+            bind_addr,
+            config.initial_max_data,
+            config.initial_max_stream_data,
+        )
+        .await?;
 
         // Generate connection IDs
         let local_cid = ConnectionId::generate(config.cid_len);
@@ -97,8 +116,8 @@ impl QuicClient {
             .map_err(|e| QuicError::InvalidPacket(format!("invalid server name: {e}")))?;
 
         let mut transport_params = packet::LocalTransportParameters::new(
-            DEFAULT_INITIAL_MAX_DATA,
-            DEFAULT_INITIAL_MAX_STREAM_DATA,
+            config.initial_max_data,
+            config.initial_max_stream_data,
             DEFAULT_INITIAL_MAX_STREAMS_BIDI,
             DEFAULT_INITIAL_MAX_STREAMS_UNI,
         );
@@ -106,17 +125,24 @@ impl QuicClient {
         transport_params.max_udp_payload_size = MAX_LOCAL_UDP_PAYLOAD_SIZE as u64;
         transport_params.initial_source_connection_id = Some(local_cid.clone());
 
-        let transport_params = packet::encode_transport_parameters(&transport_params)?;
+        let encoded = packet::encode_transport_parameters(&transport_params)?;
 
         let tls = rustls::quic::ClientConnection::new(
             Arc::new(config.tls_config),
             rustls::quic::Version::V1,
             server_name,
-            transport_params.clone(),
+            encoded,
         )
         .map_err(QuicError::Tls)?;
 
-        let mut conn = QuicConnection::new_client(socket, addr, local_cid, remote_cid, tls)?;
+        let mut conn = QuicConnection::new_client(
+            socket,
+            addr,
+            local_cid,
+            remote_cid,
+            tls,
+            &transport_params,
+        )?;
         conn.configure_client_resumption_state(
             cache_key,
             config.peer_transport_parameter_cache,
@@ -155,7 +181,7 @@ mod tests {
 
     #[test]
     fn connect_start_rejects_invalid_server_name() {
-        let mut reactor = Reactor::new();
+        let reactor = Reactor::new();
 
         let task = reactor.spawn_with_result(async move {
             let err = QuicClient::connect_start(
@@ -175,7 +201,7 @@ mod tests {
 
     #[test]
     fn connect_start_uses_configured_cid_len() {
-        let mut reactor = Reactor::new();
+        let reactor = Reactor::new();
 
         let task = reactor.spawn_with_result(async move {
             let mut config = QuicClientConfig::new(make_client_tls_config());

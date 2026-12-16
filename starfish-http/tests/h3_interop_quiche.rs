@@ -1,8 +1,16 @@
+//! Opt-in HTTP/3 interoperability tests against the external quiche client and
+//! server. Server readiness defaults to quiche's info-level
+//! `listening on {addr}` log line, so child processes run with `RUST_LOG=info`.
+//! `STARFISH_QUICHE_READY_TEXT` can override that version-sensitive contract;
+//! a `{addr}` placeholder is expanded to the selected socket address. Captured
+//! logs provide diagnostics when readiness fails. External client and
+//! availability invocations have hard execution deadlines.
+
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,11 +24,19 @@ use starfish_http::h3::server::H3Server;
 use starfish_quic::{QuicClientConfig, QuicServerConfig};
 use starfish_reactor::reactor::Reactor;
 
-fn next_addr() -> SocketAddr {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
+mod support;
+
+use support::{command_available, output_with_timeout, BackgroundCommand, CommandOutcome};
+
+const QUICHE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUICHE_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const QUICHE_READY_TEXT_ENV: &str = "STARFISH_QUICHE_READY_TEXT";
+
+fn reserve_ephemeral_udp_addr() -> io::Result<SocketAddr> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let addr = socket.local_addr()?;
     drop(socket);
-    addr
+    Ok(addr)
 }
 
 fn generate_self_signed_cert() -> Result<CertifiedKey, rcgen::Error> {
@@ -102,31 +118,6 @@ impl Drop for TempDir {
     }
 }
 
-struct ChildProcess {
-    child: Option<Child>,
-}
-
-impl ChildProcess {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    fn terminate_with_output(mut self) -> io::Result<Output> {
-        let mut child = self.child.take().unwrap();
-        let _ = child.kill();
-        child.wait_with_output()
-    }
-}
-
-impl Drop for ChildProcess {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn write_ca_cert(certified: &CertifiedKey) -> io::Result<TempPath> {
     let path = unique_temp_path("starfish-http3-quiche-ca", ".pem");
     fs::write(&path, certified.cert.pem())?;
@@ -151,21 +142,116 @@ fn write_request_body(contents: &[u8]) -> io::Result<TempPath> {
     Ok(TempPath::new(path))
 }
 
-fn wait_for_udp_port_to_bind(addr: SocketAddr, timeout: Duration) -> io::Result<()> {
+fn wait_for_quiche_server_ready(
+    child: &mut BackgroundCommand,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
+    let ready_message = quiche_server_ready_message(addr);
     while Instant::now() < deadline {
-        match std::net::UdpSocket::bind(addr) {
-            Ok(socket) => {
-                drop(socket);
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => return Ok(()),
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "quiche server exited with {status} before reporting readiness marker {ready_message:?} on {addr}.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child.stdout()?),
+                String::from_utf8_lossy(&child.stderr()?),
+            )));
         }
+
+        let stdout = child.stdout()?;
+        let stderr = child.stderr()?;
+        if String::from_utf8_lossy(&stdout).contains(&ready_message)
+            || String::from_utf8_lossy(&stderr).contains(&ready_message)
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        format!("timed out waiting for UDP listener on {addr}"),
+        format!(
+            "timed out waiting for quiche-server to report readiness marker {ready_message:?} on {addr}.\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout()?),
+            String::from_utf8_lossy(&child.stderr()?),
+        ),
+    ))
+}
+
+fn quiche_server_ready_message(addr: SocketAddr) -> String {
+    let configured = std::env::var(QUICHE_READY_TEXT_ENV).ok();
+    render_quiche_server_ready_message(configured.as_deref(), addr)
+}
+
+fn render_quiche_server_ready_message(configured: Option<&str>, addr: SocketAddr) -> String {
+    configured
+        .unwrap_or("listening on {addr}")
+        .replace("{addr}", &addr.to_string())
+}
+
+#[test]
+fn quiche_ready_marker_expands_address_placeholder() {
+    let addr: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+    assert_eq!(
+        render_quiche_server_ready_message(Some("server ready at {addr}"), addr),
+        "server ready at 127.0.0.1:4433"
+    );
+    assert_eq!(
+        render_quiche_server_ready_message(None, addr),
+        "listening on 127.0.0.1:4433"
+    );
+}
+
+fn spawn_quiche_server_with_retry(
+    executable: &Path,
+    cert: &Path,
+    key: &Path,
+    root: &Path,
+) -> io::Result<(BackgroundCommand, SocketAddr)> {
+    const START_ATTEMPTS: usize = 10;
+
+    let mut failures = Vec::new();
+    for attempt in 1..=START_ATTEMPTS {
+        let addr = reserve_ephemeral_udp_addr()?;
+        let mut command = Command::new(executable);
+        command
+            // quiche-server reports its successfully bound local address at
+            // info level; make that child-specific readiness signal visible.
+            .env("RUST_LOG", "info")
+            .arg("--listen")
+            .arg(addr.to_string())
+            .arg("--cert")
+            .arg(cert)
+            .arg("--key")
+            .arg(key)
+            .arg("--root")
+            .arg(root)
+            .args(["--name", "localhost"])
+            .arg("--no-retry");
+        let mut child = BackgroundCommand::spawn(&mut command)?;
+
+        match wait_for_quiche_server_ready(&mut child, addr, Duration::from_secs(10)) {
+            Ok(()) => {
+                return Ok((child, addr));
+            }
+            Err(err) => {
+                let output = child.terminate_with_output()?;
+                failures.push(format!(
+                    "attempt {attempt} on {addr}: {err}\nfinal status: {status}\nfinal stdout:\n{}\nfinal stderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                    status = output.status,
+                ));
+            }
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!(
+            "failed to start quiche-server after {START_ATTEMPTS} attempts:\n{}",
+            failures.join("\n")
+        ),
     ))
 }
 
@@ -181,22 +267,9 @@ fn quiche_server() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("quiche-server"))
 }
 
-fn command_available(command: &Path) -> bool {
-    match Command::new(command)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => panic!("failed to probe {:?}: {err}", command),
-    }
-}
-
 fn quiche_client_or_skip() -> Option<PathBuf> {
     let client = quiche_client();
-    if command_available(&client) {
+    if command_available(&client, QUICHE_PROBE_TIMEOUT) {
         Some(client)
     } else {
         eprintln!(
@@ -208,7 +281,7 @@ fn quiche_client_or_skip() -> Option<PathBuf> {
 
 fn quiche_server_or_skip() -> Option<PathBuf> {
     let server = quiche_server();
-    if command_available(&server) {
+    if command_available(&server, QUICHE_PROBE_TIMEOUT) {
         Some(server)
     } else {
         eprintln!(
@@ -237,20 +310,20 @@ fn h3_server_interops_with_quiche_client() {
     let server_config = make_server_config(&certified);
     let ca_cert = write_ca_cert(&certified).unwrap();
     let request_body = write_request_body(b"ping-from-quiche").unwrap();
-    let addr = next_addr();
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let response_dump_dir =
         TempDir::new(unique_temp_path("starfish-http3-quiche-client-dump", "")).unwrap();
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
     let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
 
     thread::spawn(move || {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut reactor = Reactor::new();
+        let reactor = Reactor::new();
         let server = reactor.spawn_with_result(async move {
-            let mut server = match H3Server::bind(addr, server_config).await {
+            let mut server = match H3Server::bind(bind_addr, server_config).await {
                 Ok(server) => {
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok(server.local_addr()));
                     server
                 }
                 Err(err) => {
@@ -306,14 +379,15 @@ fn h3_server_interops_with_quiche_client() {
         let _ = result_tx.send(server.unwrap_result());
     });
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => {}
+    let addr = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(addr)) => addr,
         Ok(Err(err)) => panic!("server failed before quiche client started: {err}"),
         Err(err) => panic!("timed out waiting for H3 server readiness: {err}"),
-    }
+    };
 
     let url = format!("https://localhost:{}/interop", addr.port());
-    let output = Command::new(&quiche_client)
+    let mut command = Command::new(&quiche_client);
+    command
         .args(["--method", "POST"])
         .args(["--body", request_body.as_path().to_str().unwrap()])
         .args(["--wire-version", "1"])
@@ -323,9 +397,16 @@ fn h3_server_interops_with_quiche_client() {
             "--dump-responses",
             response_dump_dir.as_path().to_str().unwrap(),
         ])
-        .arg(&url)
-        .output()
-        .unwrap();
+        .arg(&url);
+    let output = match output_with_timeout(&mut command, QUICHE_CLIENT_TIMEOUT).unwrap() {
+        CommandOutcome::Exited(output) => output,
+        CommandOutcome::TimedOut(output) => panic!(
+            "quiche client timed out after {:?}.\nstdout:\n{}\nstderr:\n{}",
+            QUICHE_CLIENT_TIMEOUT,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ),
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -361,18 +442,18 @@ fn h3_server_handles_quiche_request_burst() {
     let certified = generate_self_signed_cert().unwrap();
     let server_config = make_server_config(&certified);
     let ca_cert = write_ca_cert(&certified).unwrap();
-    let addr = next_addr();
+    let bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
     let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
 
     thread::spawn(move || {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut reactor = Reactor::new();
+        let reactor = Reactor::new();
         let server = reactor.spawn_with_result(async move {
-            let mut server = match H3Server::bind(addr, server_config).await {
+            let mut server = match H3Server::bind(bind_addr, server_config).await {
                 Ok(server) => {
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok(server.local_addr()));
                     server
                 }
                 Err(err) => {
@@ -423,22 +504,30 @@ fn h3_server_handles_quiche_request_burst() {
         let _ = result_tx.send(server.unwrap_result());
     });
 
-    match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => {}
+    let addr = match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(addr)) => addr,
         Ok(Err(err)) => panic!("server failed before quiche burst client started: {err}"),
         Err(err) => panic!("timed out waiting for H3 server readiness: {err}"),
-    }
+    };
 
     let url = format!("https://localhost:{}/burst", addr.port());
-    let output = Command::new(&quiche_client)
+    let mut command = Command::new(&quiche_client);
+    command
         .args(["--wire-version", "1"])
         .args(["--requests", &REQUESTS.to_string()])
         .args(["--connect-to", &format!("127.0.0.1:{}", addr.port())])
         .args(["--trust-origin-ca-pem", ca_cert.as_path().to_str().unwrap()])
         .args(["--dump-json"])
-        .arg(&url)
-        .output()
-        .unwrap();
+        .arg(&url);
+    let output = match output_with_timeout(&mut command, QUICHE_CLIENT_TIMEOUT).unwrap() {
+        CommandOutcome::Exited(output) => output,
+        CommandOutcome::TimedOut(output) => panic!(
+            "quiche burst client timed out after {:?}.\nstdout:\n{}\nstderr:\n{}",
+            QUICHE_CLIENT_TIMEOUT,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ),
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -487,24 +576,15 @@ fn h3_client_interops_with_quiche_server() {
     )
     .unwrap();
 
-    let addr = next_addr();
-    let server = ChildProcess::new(
-        Command::new(&quiche_server)
-            .args(["--listen", &addr.to_string()])
-            .args(["--cert", server_cert.as_path().to_str().unwrap()])
-            .args(["--key", server_key.as_path().to_str().unwrap()])
-            .args(["--root", root_dir.as_path().to_str().unwrap()])
-            .args(["--name", "localhost"])
-            .args(["--no-retry"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    let (server, addr) = spawn_quiche_server_with_retry(
+        &quiche_server,
+        server_cert.as_path(),
+        server_key.as_path(),
+        root_dir.as_path(),
+    )
+    .unwrap();
 
-    wait_for_udp_port_to_bind(addr, Duration::from_secs(10)).unwrap();
-
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let client = reactor.spawn_with_result(async move {
         let mut client = H3Client::connect(addr, "localhost", client_config)
             .await

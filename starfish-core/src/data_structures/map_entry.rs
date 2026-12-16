@@ -14,24 +14,28 @@
 //! - non-null  → entry present, pointer is the current value;
 //! - null      → **tombstone**: the entry was claimed by `remove` and is logically
 //!   absent, even while its node is still physically linked (remove claims FIRST,
-//!   then marks + unlinks the node). All readers must treat null as "no entry".
+//!   then marks + unlinks the node). Map lookups and value reads (`MapCollection`
+//!   APIs) must treat null as "no entry"; structural `SortedCollection` iterators
+//!   (`iter` / `range`) follow the backend's node-visibility rule and may still
+//!   yield a claimed node until it is marked or unlinked (or if already cached).
 //!
-//! This single atomic carries the update↔remove linearization: `remove` linearizes
-//! at [`claim_value`](MapEntry::claim_value) (unique winner), `update` linearizes at
-//! [`replace_value`](MapEntry::replace_value) (CAS that fails on the tombstone), so
-//! an update can never succeed after the remove it races — the remover always
-//! returns the then-current value.
+//! `replace_value` and `claim_value` compete on this one pointer. If the
+//! replacement CAS wins, the next claim takes the new value unless another
+//! update intervenes. If the claim wins, the updater observes null and
+//! fails. Reinserting the same key creates another entry. The old entry
+//! stays claimed.
 //!
 //! Value-lifetime invariants (each `V` freed exactly once, always through one path):
 //! - `value` holds a `Box::into_raw(V)` pointer; non-null for a live entry.
 //! - The CURRENT value is freed by [`Drop`] when the node is reclaimed (null-checked:
 //!   a claimed entry's value was already taken by the remover).
 //! - A REPLACED value is retired by the updater, and a CLAIMED value by the remover,
-//!   via the guard's `defer_destroy` (using [`MapEntry::drop_value`]) — never freed
+//!   via the guard's `defer_destroy` (using `MapEntry::drop_value`) — never freed
 //!   inline, because a pinned reader may still hold a borrow of it.
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
 
 /// A key-value entry that orders/compares by `key` only, with the value held behind
@@ -67,25 +71,37 @@ impl<K, V> MapEntry<K, V> {
         }
     }
 
+    /// Create a stack-only search key with a null value pointer (no heap allocation).
+    ///
+    /// Crate-private so callers can only pass it to comparison/seek paths (never
+    /// insert a tombstone entry into a live collection).
+    #[inline]
+    pub(crate) fn search_key(key: K) -> Self {
+        Self {
+            key,
+            value: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
     /// The immutable key.
     #[inline]
     pub fn key(&self) -> &K {
         &self.key
     }
 
-    /// The current value pointer (Acquire load). **Null means the entry is a
-    /// tombstone (logically removed)** — callers must check before dereferencing.
-    /// Hand a non-null pointer to [`Guard::make_ref`](crate::guard::Guard::make_ref)
+    /// The current value pointer (Acquire load). Returns `None` when the entry is a
+    /// tombstone (logically removed), preventing accidental null dereference at the
+    /// type level. Hand `ptr.as_ptr()` to [`Guard::make_ref`](crate::guard::Guard::make_ref)
     /// to build a guard-protected value handle; the caller must hold a pinned guard
     /// across the load + `make_ref`.
     #[inline]
-    pub(crate) fn value_ptr(&self) -> *const V {
-        self.value.load(AtomicOrdering::Acquire)
+    pub(crate) fn value_ptr(&self) -> Option<NonNull<V>> {
+        NonNull::new(self.value.load(AtomicOrdering::Acquire))
     }
 
     /// Atomically install `new` as the value, returning the previous pointer for the
-    /// caller to retire via the epoch guard — or `None` (with `new` dropped) if the
-    /// entry was already claimed by a remover (null tombstone).
+    /// backend update path to retire via its guard — or `None` (with `new` dropped)
+    /// if the entry was already claimed by a remover (null tombstone).
     ///
     /// This is the map-UPDATE linearization point. Failing on the tombstone is what
     /// makes `update` linearizable against `remove`: an update can only succeed
@@ -117,13 +133,14 @@ impl<K, V> MapEntry<K, V> {
 
     /// Atomically claim the value, leaving a null **tombstone**: the map-REMOVE
     /// linearization point. Exactly one claimer wins per entry lifetime; the winner
-    /// receives the value pointer to clone-then-retire via the epoch guard (a pinned
-    /// reader may still hold a borrow of it — never free it inline). Returns `None`
-    /// if the entry was already claimed.
+    /// owns retirement of the claimed value. The public SkipList remover
+    /// schedules destruction before cloning under its pin. A second claim
+    /// on this entry returns `None`.
     ///
-    /// After a claim, the entry reads as ABSENT (`value_ptr()` is null) even though
+    /// After a claim, the entry reads as ABSENT (`value_ptr()` returns `None`) even though
     /// its node may still be physically linked and unmarked for a short window —
-    /// readers must treat a null value pointer as "no entry".
+    /// map lookups and value reads must treat `None` as "no entry" (whereas
+    /// structural `SortedCollection` iterators follow node visibility).
     #[inline]
     pub(crate) fn claim_value(&self) -> Option<*mut V> {
         let old = self

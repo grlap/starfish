@@ -1,19 +1,15 @@
-//! Lock-free sorted collection implementations.
+//! Concurrent sorted lists and compatibility exports.
 //!
-//! Collections are parameterized by a guard type `G: Guard` that determines
-//! the memory reclamation strategy:
-//!
-//! - `DeferredGuard`: Testing - defers destruction until guard drops
-//! - `EpochGuard`: Production - epoch-based reclamation (crossbeam-epoch)
+//! [`SkipList`] and [`SortedList`] use a [`Guard`](crate::Guard) for concurrent
+//! access. The `Treap` and `treap` re-exports preserve existing imports.
+//! New code can use [`sequential::Treap`](super::sequential::Treap) for
+//! exclusive writes through `&mut self`.
 
 pub mod skip_list;
 pub mod sorted_list;
-pub mod treap;
 
-// load_consume and prefetch_read live in internal::atomic_ptr (shared with trie).
-pub(crate) use super::internal::load_consume;
 pub(crate) use super::internal::prefetch_read;
 
+pub use super::sequential::{Treap, treap};
 pub use skip_list::{SkipList, SkipNodePosition};
 pub use sorted_list::{ListNodePosition, SortedList};
-pub use treap::Treap;

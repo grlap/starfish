@@ -17,6 +17,12 @@
 //! `next_node` skips a node's same-key UPDATE replacement, so the iterator checks assert the STRICT
 //! invariant (exactly N keys, strictly ascending) concurrently with replace+free. Run under ASan
 //! to prove no UAF.
+//!
+//! ASan invocation (automated via `.github/scripts/check-reclamation-gate.sh`):
+//! ```text
+//! RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p starfish-crossbeam \
+//!   --target x86_64-unknown-linux-gnu --test skip_trie_map_epoch
+//! ```
 
 use starfish_core::data_structures::pair::Pair;
 use starfish_core::data_structures::{MapCollection, SkipTrie, SortedCollection};

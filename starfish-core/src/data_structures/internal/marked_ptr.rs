@@ -40,7 +40,7 @@ impl<T> MarkedPtr<T> {
     /// Strip mark bits from a raw pointer without creating a MarkedPtr instance.
     #[inline(always)]
     pub(crate) fn unmask(ptr: *mut T) -> *mut T {
-        (ptr as usize & !ALL_MARKS) as *mut T
+        ptr.map_addr(|addr| addr & !ALL_MARKS)
     }
 
     // =========================================================================
@@ -50,7 +50,7 @@ impl<T> MarkedPtr<T> {
     /// Get the clean pointer without mark bits (the one you dereference).
     #[inline(always)]
     pub(crate) fn as_ptr(&self) -> *mut T {
-        (self.ptr as usize & !ALL_MARKS) as *mut T
+        self.ptr.map_addr(|addr| addr & !ALL_MARKS)
     }
 
     /// Get the raw pointer with mark bits intact (for CAS operations).
@@ -66,19 +66,19 @@ impl<T> MarkedPtr<T> {
     /// Check if DELETE-marked (bit 0).
     #[inline(always)]
     pub(crate) fn is_delete_marked(&self) -> bool {
-        (self.ptr as usize & DELETE_MARK) != 0
+        (self.ptr.addr() & DELETE_MARK) != 0
     }
 
     /// Check if UPDATE-marked (bit 1).
     #[inline(always)]
     pub(crate) fn is_update_marked(&self) -> bool {
-        (self.ptr as usize & UPDATE_MARK) != 0
+        (self.ptr.addr() & UPDATE_MARK) != 0
     }
 
     /// Check if any mark bit is set.
     #[inline(always)]
     pub(crate) fn is_any_marked(&self) -> bool {
-        (self.ptr as usize & ALL_MARKS) != 0
+        (self.ptr.addr() & ALL_MARKS) != 0
     }
 
     // =========================================================================
@@ -88,30 +88,28 @@ impl<T> MarkedPtr<T> {
     /// Create DELETE-marked version of this pointer.
     #[inline(always)]
     pub(crate) fn with_mark(&self, mark: bool) -> Self {
-        let ptr_bits = self.as_ptr() as usize;
-        let current_update = self.ptr as usize & UPDATE_MARK;
-        let marked_bits = if mark {
-            ptr_bits | DELETE_MARK | current_update
-        } else {
-            ptr_bits | current_update
-        };
         MarkedPtr {
-            ptr: marked_bits as *mut T,
+            ptr: self.ptr.map_addr(|addr| {
+                if mark {
+                    addr | DELETE_MARK
+                } else {
+                    addr & !DELETE_MARK
+                }
+            }),
         }
     }
 
     /// Create UPDATE-marked version of this pointer.
     #[inline(always)]
     pub(crate) fn with_update_mark(&self, mark: bool) -> Self {
-        let ptr_bits = self.as_ptr() as usize;
-        let current_delete = self.ptr as usize & DELETE_MARK;
-        let marked_bits = if mark {
-            ptr_bits | UPDATE_MARK | current_delete
-        } else {
-            ptr_bits | current_delete
-        };
         MarkedPtr {
-            ptr: marked_bits as *mut T,
+            ptr: self.ptr.map_addr(|addr| {
+                if mark {
+                    addr | UPDATE_MARK
+                } else {
+                    addr & !UPDATE_MARK
+                }
+            }),
         }
     }
 }

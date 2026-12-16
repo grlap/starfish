@@ -3,20 +3,50 @@
 //! Implements `SortedCollection` using a singly-linked list with mark-based
 //! logical deletion. Simpler than skip list but O(n) traversal.
 //! Parameterized by `Guard` for memory reclamation.
+//!
+//! # Concurrent changes to a `SortedList<Pair<K, V>>` map
+//!
+//! INSERT publishes the new node by changing its predecessor's link.
+//! Another thread can remove that node before INSERT returns. In that
+//! case both calls succeed and the key is absent until reinserted.
+//!
+//! UPDATE and DELETE (`MapCollection::remove`) compete on the current
+//! node's outgoing link. Assume the key holds 1 and only two calls race.
+//!
+//! - If `update(k, 2)` wins, one CAS marks the old node and links a
+//!   same-key replacement. DELETE retries on the replacement and returns
+//!   `Some(2)`. There is no gap in which an INSERT can claim the key.
+//! - If DELETE marks the old node first, it returns `Some(1)`. UPDATE
+//!   finds no live entry and returns `false`.
+//!
+//! A concurrent reinsertion changes the example. A retry searches by key
+//! and can find a new node. Cleanup still targets the specific marked
+//! node. With only one level, the mark winner can confirm the bypass and
+//! retire that node directly. Traversals may help bypass it.
+//!
+//! Use `MapCollection::update` to change a value. The set operation
+//! `SortedCollection::update` only checks membership.
+//!
+//! `verification/lean/TRAVERSAL.md` documents the corresponding protected,
+//! sequentially consistent Lean model: traversal ticks, stale CAS validation,
+//! historical lookup witnesses, and frozen-predecessor unlink recovery.
+//! These proofs do not yet establish Rust weak-memory or reclamation refinement.
 
 use std::borrow::Borrow;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use super::load_consume;
 use crate::data_structures::CollectionNode;
 use crate::data_structures::MarkedPtr;
 use crate::data_structures::NodePosition;
 use crate::data_structures::Pair;
-use crate::data_structures::hash::map_collection::{MapCollection, MapCollectionInternal, MapNode};
+use crate::data_structures::hash::map_collection::{
+    MapCollection, MapCollectionInternal, MapNode, facade,
+};
 use crate::data_structures::internal::UnpublishedNode;
+use crate::data_structures::ordered_iterator::OrderedIterator;
 use crate::data_structures::{SortedCollection, SortedCollectionInternal};
-use crate::guard::Guard;
+use crate::guard::{Guard, Reclaims};
 
 type NodePtr<T> = *mut SortedListNode<T>;
 
@@ -24,13 +54,13 @@ type NodePtr<T> = *mut SortedListNode<T>;
 /// Concurrent single list implementation based on Harris's paper 'A Pragmatic Implementation of Non-Blocking Linked-Lists'.
 /// Modified to support find() and update() operations for use in SplitOrderedHashMap
 ///
-// IMPORTANT: Memory Reclamation Issue
-// ===================================
-// Like the original implementation, this has a memory leak to prevent use-after-free.
-// Deleted nodes are unlinked but not freed. In production, use:
-// - crossbeam-epoch for epoch-based reclamation
-// - hazard pointers
-// - or another safe memory reclamation scheme
+// MEMORY RECLAMATION:
+// ===================
+// The selected Guard controls deferred destruction. Unlinking is not freeing:
+// guard-protected readers may still hold the detached allocation. The successful
+// logical mutation owns retirement after physical unlink has been established.
+// The Lean collection model retains detached records; that modeling boundary
+// must not be mistaken for a proof of any concrete Guard implementation.
 //
 // FAILURE RECOVERY:
 // =================
@@ -38,6 +68,12 @@ type NodePtr<T> = *mut SortedListNode<T>;
 // from the start_node passed to node_location_from_internal. This maintains
 // compatibility with split-ordered hashmap which provides bucket sentinels as
 // start nodes (not HEAD).
+//
+// If the start_node itself is observed marked, it is permanently degraded to
+// HEAD for the rest of the operation: a marked slot is FROZEN (every CAS
+// expects a clean value), so retrying any snip or publish CAS through it can
+// never succeed — restarting from the dead hint would reproduce the same state
+// forever. Bucket sentinels are never marked.
 //
 // =============================================================================
 // SORTED LIST INVARIANTS & REMOVE OPERATION
@@ -54,7 +90,7 @@ type NodePtr<T> = *mut SortedListNode<T>;
 //
 // INVARIANTS:
 // 1. List is always sorted by key (ascending)
-// 2. No duplicate keys allowed
+// 2. No duplicate LIVE keys; marked old nodes may share a replacement's key
 // 3. Marked nodes must be physically unlinked before Drop
 // 4. HEAD sentinel is never marked or removed
 //
@@ -82,58 +118,12 @@ type NodePtr<T> = *mut SortedListNode<T>;
 // CAS FAILURE CASES IN PHYSICAL UNLINK
 // =============================================================================
 //
-// When CAS(pred.next, curr, next) fails, we get actual = pred.next
-//
-// CASE 1: actual.as_ptr() == curr (but CAS failed)
-// ─────────────────────────────────────────────────
-// Meaning: pred is marked (actual = curr | MARK)
-//
-//          pred ──╳───► curr ──╳───► next
-//               │            │
-//            (marked)     (marked)
-//
-// Solution: Restart traversal from start_node to find unmarked predecessor
-//
-// CASE 2: actual.as_ptr() != curr AND actual.key >= curr.key
-// ───────────────────────────────────────────────────────────
-// Meaning: curr was already unlinked by another thread
-//
-// Before:  pred ──────► curr ──────► next(30)
-// After:   pred ─────────────────────► next(30)
-//                                      ▲
-//                                   actual
-//
-// actual.key (30) >= curr.key (20) → curr is gone, we're done!
-//
-// CASE 3: actual.as_ptr() != curr AND actual.key < curr.key
-// ──────────────────────────────────────────────────────────
-// Meaning: A node was INSERTED between pred and curr
-//
-// Before:  pred ──────► curr(20) ──╳───► next
-//
-// After:   pred ──────► X(15) ──────► curr(20) ──╳───► next
-//                       ▲
-//                    actual (inserted node)
-//
-// actual.key (15) < curr.key (20) → insert happened!
-// Solution: Advance pred to actual (the inserted node), retry CAS
-//
-// This case is critical: Without checking key, we might incorrectly assume
-// curr was unlinked when it's actually still in the list via the inserted node.
-//
-// =============================================================================
-// WHY INSERT CAN'T PREVENT THIS (Race Condition)
-// =============================================================================
-//
-// Insert cannot atomically check-then-CAS:
-// 1. Insert checks: curr is not marked ✓
-// 2. [Window] Another thread marks curr
-// 3. Insert CAS succeeds (pred.next was still curr)
-// 4. Result: new_node.next → marked curr (problematic!)
-//
-// Therefore, REMOVE must handle this by retrying until physical unlink succeeds.
-//
-// =============================================================================
+// A failed CAS can mean a helper already unlinked curr, another node was
+// inserted before curr, or pred itself was marked. Recover by following links
+// from the live start_node (e.g. a SplitOrderedHashMap bucket sentinel) —
+// permanently degrading to HEAD if start_node is marked — and checking node
+// identities. Keys may run user comparison code, so physical cleanup and
+// retirement must be independent of their ordering.
 //
 #[derive(Debug)]
 pub struct SortedListNode<T> {
@@ -164,13 +154,10 @@ impl<T> SortedListNode<T> {
     // Next pointer accessors
     // =========================================================================
 
-    /// Load next pointer (consume ordering).
-    ///
-    /// Uses load_consume: Relaxed + compiler_fence on ARM (plain `ldr`),
-    /// Acquire on x86 (plain `mov` under TSO).
+    /// Acquire the initialization published by a CAS on this link.
     #[inline]
     pub(super) fn get_next(&self) -> NodePtr<T> {
-        load_consume(&self.next)
+        self.next.load(Ordering::Acquire)
     }
 
     /// Store next pointer (Relaxed ordering)
@@ -184,9 +171,7 @@ impl<T> SortedListNode<T> {
     /// CAS next pointer (Release/Acquire ordering)
     #[inline]
     fn cas_next(&self, expected: NodePtr<T>, new: NodePtr<T>) -> Result<NodePtr<T>, NodePtr<T>> {
-        // Acquire on failure is required because `unlink_marked_node` may
-        // dereference the returned pointer immediately after a failed CAS.
-        // (unsound on weakly-ordered architectures without it).
+        // first_node_internal follows the published pointer returned on failure.
         self.next
             .compare_exchange(expected, new, Ordering::Release, Ordering::Acquire)
     }
@@ -202,6 +187,18 @@ impl<T> SortedListNode<T> {
         // as a published node pointer before retrying.
         self.next
             .compare_exchange_weak(expected, new, Ordering::Release, Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_get_next(&self) -> NodePtr<T> {
+        self.get_next()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mark_delete(&self) {
+        let next = self.get_next();
+        self.cas_next(next, MarkedPtr::new(next).with_mark(true).as_raw())
+            .expect("test_mark_delete expects an uncontended unmarked slot");
     }
 }
 
@@ -293,31 +290,46 @@ impl<T> ListNodePosition<T> {
 pub struct SortedList<T, G: Guard> {
     pub(crate) head: AtomicPtr<SortedListNode<T>>,
     /// Shared guard instance for deferred destruction.
-    /// All deleted nodes are deferred to this guard and freed when it drops.
+    /// Its reclamation policy must support every stored payload.
     guard: G,
 }
+
+// SAFETY: the list owns its nodes, including retired payloads still held
+// by a local guard. Moving the list can move their destruction. Shared
+// methods may transfer ownership and expose &T under a pin. AtomicPtr
+// alone would impose neither constraint. Guard requires Send + Sync.
+unsafe impl<T: Send, G: Guard> Send for SortedList<T, G> {}
+unsafe impl<T: Send + Sync, G: Guard> Sync for SortedList<T, G> {}
 
 impl<T, G> SortedList<T, G>
 where
     T: Eq + Ord,
-    G: Guard,
+    G: Reclaims<T>,
 {
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    where
+        G: Default,
+    {
+        Self::with_guard(G::default())
+    }
+
+    /// Create a new empty sorted list using `guard` for memory reclamation.
+    ///
+    /// Use this when the guard carries per-instance context (e.g. a
+    /// domain-aware guard bound to a specific reclamation domain); every pin,
+    /// deferral, and guarded reference of this list goes through it.
+    pub fn with_guard(guard: G) -> Self {
         // Create sentinel head node without a value.
         //
         let head_node = Box::into_raw(Box::new(SortedListNode::new_sentinel()));
         SortedList {
             head: AtomicPtr::new(head_node),
-            guard: G::default(),
+            guard,
         }
     }
+}
 
-    /// Get the shared guard instance for this collection.
-    /// Used by SortedCollection trait methods for deferred destruction.
-    pub fn guard(&self) -> &G {
-        &self.guard
-    }
-
+impl<T: Ord, G: Guard> SortedList<T, G> {
     /// Unlinks a marked node from the list, guaranteeing completion before return.
     ///
     /// After marking a node (DELETE or UPDATE), this function snips it out
@@ -330,189 +342,87 @@ where
     /// This is REQUIRED for safe epoch-based reclamation - nodes must be fully
     /// unlinked before being deferred for deallocation.
     ///
-    /// Returns the final predecessor node (may differ from initial pred if retries occurred).
+    /// Returns the predecessor used for the unlink, or the original search hint if a helper won.
     ///
     /// # Safety
-    /// - `marked_node` and `replacement` must be valid pointers
+    /// - `original_pred` must be the pinned predecessor observed by the original search
+    /// - `replacement` must be the untagged successor frozen in `marked_node.next` (possibly null)
     /// - `marked_node` must already be marked (DELETE or UPDATE)
-    /// - `start_node` must be a valid starting point for traversal (or None for HEAD)
+    /// - `start_node`, if `Some`, must be a pinned node from this list that either
+    ///   strictly precedes `marked_node` (e.g. a `SplitOrderedHashMap` bucket sentinel
+    ///   from which `marked_node` was reached) or is already marked (in which case it
+    ///   permanently degrades to `HEAD`).
     /// - The caller must hold a pinned epoch guard; this function traverses and
     ///   CAS-retries against nodes that a concurrent thread may be reclaiming.
     unsafe fn unlink_marked_node(
         &self,
-        mut pred: NodePtr<T>,
+        original_pred: NodePtr<T>,
         marked_node: NodePtr<T>,
         replacement: NodePtr<T>,
-        start_node: Option<NodePtr<T>>,
-    ) -> NodePtr<T>
-    where
-        T: Ord,
-    {
-        // SAFETY: `marked_node` is a valid, allocated node per the function's safety contract.
-        // The caller guarantees it is pinned by a memory reclamation guard, preventing reclamation.
-        let key = unsafe { (*marked_node).key() };
-        // Shadow parameter with mutable local - once invalid, stays None
-        let mut start_node = start_node;
+        mut start_node: Option<NodePtr<T>>,
+    ) -> NodePtr<T> {
+        // SAFETY: the caller keeps the original predecessor and target pinned.
+        if unsafe { (*original_pred).cas_next(marked_node, replacement) }.is_ok() {
+            return original_pred;
+        }
 
-        loop {
-            // Try to unlink: CAS pred.next from marked_node to replacement
-            // SAFETY: `pred` is valid — it was either passed in by the caller (safety contract)
-            // or found via traversal from HEAD under the guard, preventing reclamation.
-            let cas_result = unsafe { (*pred).cas_next(marked_node, replacement) };
-
-            if cas_result.is_ok() {
-                // Successfully unlinked
-                return pred;
-            }
-
-            // CAS failed - need to find a new valid predecessor
-            // This can happen if:
-            // 1. pred was marked (deleted by another thread)
-            // 2. Something was inserted between pred and marked_node
-            // 3. Another thread already unlinked marked_node (we're done!)
-
-            // Check if marked_node was already unlinked by examining the actual value
-            let actual = cas_result.unwrap_err();
-            let actual_ptr = MarkedPtr::unmask(actual);
-
-            // If pred.next no longer points to marked_node and points to something
-            // with key >= marked_node's key, the node was already unlinked.
-            //
-            // SOUNDNESS (vs the multi-level skip-list bug this resembles): drawing
-            // "already unlinked" from a key comparison is safe HERE even if `actual`
-            // came from a marked (frozen) pred slot, because a single-level list has
-            // in-edge continuity — a node observed linked stays linked until the one
-            // edge pointing at it is CASed away, so a frozen snapshot that sorts past
-            // `marked_node` can only exist if `marked_node` was already unlinked
-            // through that very edge. Multi-level towers have NO such continuity (a
-            // node can link into level L after a neighbor's level-L slot froze),
-            // which is why `SkipList`/`SkipTrie::unlink_at_level` must recover off
-            // marked slots before concluding anything.
-            if actual_ptr != marked_node {
-                if actual_ptr.is_null() {
-                    // pred.next is null - marked_node was definitely unlinked
-                    return pred;
-                }
-                // SAFETY: `actual_ptr` is non-null (checked above), unmasked, and was loaded from
-                // pred.next via CAS failure — it is a live node protected by the guard.
-                let actual_key = unsafe { (*actual_ptr).key() };
-                if actual_key > key {
-                    // pred.next points past marked_node - already unlinked
-                    return pred;
-                }
-                // actual_key == key but different node: might be concurrent INSERT,
-                // need to traverse to check if our marked_node is still in the list
-                // actual_key < key: something was inserted between pred and marked_node
-                // Need to find the new predecessor
-            }
-
-            // Traverse from start to find the current predecessor of marked_node
-            // IMPORTANT: We can't use start_node if it:
-            // 1. IS the marked_node itself (we'd start after the node we're looking for)
-            // 2. Is marked for deletion (invalid starting point)
-            // In these cases, fall back to HEAD.
-            let mut start = match start_node {
-                Some(s) => {
-                    let s_clean = MarkedPtr::unmask(s);
-                    if s_clean == marked_node {
-                        // Can't start from the node we're trying to unlink!
-                        // Invalidate for future iterations
+        let head = self.head.load(Ordering::Acquire);
+        'restart: loop {
+            let (mut pred, mut curr) = match start_node {
+                Some(hint) => {
+                    let hint = MarkedPtr::unmask(hint);
+                    if hint.is_null() {
                         start_node = None;
-                        self.head.load(Ordering::Acquire)
+                        // SAFETY: HEAD lives as long as the list and its link is always clean.
+                        (head, unsafe { (*head).get_next() })
                     } else {
-                        // Check if start_node is marked (being deleted)
-                        // SAFETY: `s_clean` is unmasked and non-null (not equal to marked_node).
-                        // It was provided by the caller as a valid starting point under the guard.
-                        let s_next = unsafe { (*s_clean).get_next() };
-                        if MarkedPtr::new(s_next).is_any_marked() {
-                            // Start node is being deleted, use HEAD
-                            // Invalidate for future iterations
+                        // SAFETY: `hint` is a valid pinned node per contract. If its
+                        // link is unmarked, it is live (reachable from HEAD) and
+                        // strictly precedes `marked_node`; otherwise its slot is frozen,
+                        // so permanently degrade to HEAD.
+                        let hint_next = unsafe { (*hint).get_next() };
+                        if MarkedPtr::new(hint_next).is_any_marked() {
                             start_node = None;
-                            self.head.load(Ordering::Acquire)
+                            // SAFETY: HEAD lives as long as the list and its link is always clean.
+                            (head, unsafe { (*head).get_next() })
                         } else {
-                            s_clean
+                            (hint, hint_next)
                         }
                     }
                 }
-                None => self.head.load(Ordering::Acquire),
+                None => {
+                    // SAFETY: HEAD lives as long as the list and its link is always clean.
+                    (head, unsafe { (*head).get_next() })
+                }
             };
-
-            pred = start;
-            // SAFETY: `pred` is either the HEAD sentinel (always valid) or a validated
-            // start_node. Both are valid, allocated nodes protected by the guard.
-            let mut curr = unsafe { (*pred).get_next() };
-
-            loop {
-                curr = MarkedPtr::unmask(curr);
-
-                if curr.is_null() {
-                    // Reached end without finding marked_node - it's already unlinked
-                    return pred;
-                }
-
-                if curr == marked_node {
-                    // Found it - pred is the current predecessor, retry CAS
-                    break;
-                }
-
-                // SAFETY: `curr` is non-null (checked above), unmasked, and was reached by
-                // traversal from HEAD/start_node. The guard prevents reclamation.
-                let next = unsafe { (*curr).get_next() };
-                let next_marked = MarkedPtr::new(next);
-
-                // Skip over any marked nodes during traversal
-                if next_marked.is_any_marked() {
-                    // Try to help snip this marked node
-                    // SAFETY: `pred` is a valid node — it was set from `start` (HEAD or validated
-                    // start_node) and advanced only through live, unmasked nodes during traversal.
-                    let snip_result = unsafe { (*pred).cas_next(curr, next_marked.as_ptr()) };
-
-                    if snip_result.is_err() {
-                        // Snip failed - pred might be marked (being deleted by another thread)
-                        // Check if pred.next is marked, indicating pred is being removed
-                        // SAFETY: `pred` is valid — same reasoning as the CAS above.
-                        let pred_next_raw = unsafe { (*pred).get_next() };
-                        if MarkedPtr::new(pred_next_raw).is_any_marked() {
-                            // pred is being deleted, need to restart from a valid node
-                            // Try start first (more efficient), fall back to HEAD if start is also marked
-                            // SAFETY: `start` is either HEAD (always valid) or a validated start_node
-                            // from the outer match. Protected by the guard.
-                            let start_next = unsafe { (*start).get_next() };
-                            if MarkedPtr::new(start_next).is_any_marked() {
-                                // start is also invalid, update it to HEAD for all future restarts
-                                // Also invalidate start_node for future outer loop iterations
-                                start_node = None;
-                                start = self.head.load(Ordering::Acquire);
-                            }
-                            pred = start;
-                            // SAFETY: `pred` is HEAD (just assigned above) or a validated
-                            // start_node — always a valid, allocated sentinel or list node.
-                            curr = unsafe { (*pred).get_next() };
-                            continue;
-                        }
+            while !curr.is_null() && curr != replacement {
+                // SAFETY: curr came from a published, untagged link under the caller's pin.
+                let next = MarkedPtr::new(unsafe { (*curr).get_next() });
+                if next.is_any_marked() {
+                    // A clean incoming link can be changed only on a live predecessor.
+                    // Help other marked nodes as well, so a stalled remover cannot
+                    // leave a frozen predecessor blocking our own unlink.
+                    // SAFETY: `pred` is HEAD or a guard-protected node reached via an
+                    // untagged link while pinned; `cas_next` is an atomic operation on
+                    // its valid `AtomicPtr`.
+                    if unsafe { (*pred).cas_next(curr, next.as_ptr()) }.is_err() {
+                        continue 'restart;
                     }
-
-                    // SAFETY: `pred` is valid — it is either HEAD, a validated start_node,
-                    // or a node reached via traversal. Protected by the guard.
-                    curr = unsafe { (*pred).get_next() };
-                    continue;
+                    if curr == marked_node {
+                        return pred;
+                    }
+                } else {
+                    pred = curr;
                 }
-
-                // Check if we've passed marked_node's position
-                // SAFETY: `curr` is non-null (checked at loop top), unmasked, and reached via
-                // traversal from HEAD/start. The guard prevents reclamation.
-                let curr_key = unsafe { (*curr).key() };
-                if curr_key > key {
-                    // We're past where marked_node could be - it's already unlinked
-                    return pred;
-                }
-                // curr_key == key but curr != marked_node: concurrent INSERT created
-                // a node with the same key, our marked_node might still be after it
-
-                pred = curr;
-                curr = next;
+                curr = next.as_ptr();
             }
-            // Loop back to retry CAS with new pred
+            // A marked node stays in its original position until unlinked. A
+            // traversal from a live predecessor strictly ahead of `marked_node`
+            // (a live `start_node` or HEAD) reaching its frozen successor or the
+            // end without crossing it therefore establishes that another thread
+            // unlinked it. Keep the original hint: the scan may have ended far
+            // beyond its key.
+            return original_pred;
         }
     }
 
@@ -522,6 +432,11 @@ where
     // When CAS fails during snipping, we restart from start_node (not HEAD).
     // This maintains compatibility with split-ordered hashmap which provides
     // bucket sentinels as start nodes.
+    //
+    // A start_node observed marked is permanently degraded to HEAD (see the
+    // livelock guard below): its slot is frozen, so a returned pred == start
+    // could never be CASed and a marked frozen successor could never be
+    // snipped — each retry would reproduce the same state forever.
     //
     // INVARIANT: All returned pointers (pred, curr) are clean (unmasked).
     // Callers may rely on this without additional unmasking.
@@ -539,6 +454,10 @@ where
         T: Borrow<Q>,
         Q: Ord,
     {
+        // Shadow with a mutable local — once the start hint is observed dead
+        // (its slot marked), it stays degraded to HEAD for all remaining retries.
+        let mut head_node = head_node;
+
         'retry: loop {
             let mut pred_node = match head_node {
                 Some(start_node) => MarkedPtr::unmask(start_node),
@@ -549,6 +468,27 @@ where
             // caller-provided start_node. Both are valid, allocated nodes. The caller
             // holds a pinned guard, preventing reclamation.
             let mut curr_node = unsafe { (*pred_node).get_next() };
+
+            // LIVELOCK GUARD: a mark on the start hint's own slot means the hint
+            // node is logically deleted and its slot is FROZEN (marked slots are
+            // terminal: every CAS expects a clean value). The unmask at the loop
+            // top would silently erase that fact, after which any help-snip of a
+            // marked successor — and any caller CAS against a returned
+            // pred == hint — fails forever while each `'retry` reproduces the
+            // identical state. Degrade to HEAD permanently instead. The check may race with a
+            // concurrent mark, but marking is irreversible, so the very next
+            // retry detects it — at most one wasted round. HEAD's slot is never
+            // marked (only keyed nodes are marked), so this fires only for
+            // caller-provided hints and costs the fast path a single bit test on
+            // an already-loaded value.
+            if head_node.is_some() && MarkedPtr::new(curr_node).is_any_marked() {
+                head_node = None;
+                pred_node = self.head.load(Ordering::Acquire);
+                // SAFETY: the HEAD sentinel is allocated in `new()` and never
+                // deallocated until `Drop`; the caller's pinned guard covers
+                // the traversal.
+                curr_node = unsafe { (*pred_node).get_next() };
+            }
 
             loop {
                 curr_node = MarkedPtr::unmask(curr_node);
@@ -622,7 +562,7 @@ impl<T: Ord, G: Guard> SortedList<T, G> {
     ///
     /// # Precondition
     ///
-    /// The caller **must** hold a pinned epoch guard (`G::pin()`) for the
+    /// The caller **must** hold a pinned epoch guard (a read guard from the collection's stored `guard`) for the
     /// duration of this call.
     pub(crate) fn find_by_internal<Q>(&self, key: &Q) -> Option<NodePtr<T>>
     where
@@ -648,7 +588,7 @@ impl<T: Ord, G: Guard> SortedList<T, G> {
     /// Core CAS-mark-snip loop for node removal. Returns `(final_pred, curr)`
     /// on success.
     ///
-    /// The caller **must** hold a pinned epoch guard (`G::pin()`).
+    /// The caller **must** hold a pinned epoch guard (a read guard from the collection's stored `guard`).
     fn remove_internal<Q>(
         &self,
         key: &Q,
@@ -716,49 +656,47 @@ fn unpublished_node<T>(node: SortedListNode<T>) -> UnpublishedNode<SortedListNod
     }
 }
 
-/// Implement SortedCollectionInternal for SortedList.
-///
-impl<T, G> SortedCollectionInternal<T> for SortedList<T, G>
-where
-    T: Eq + Ord,
-    G: Guard,
-{
-    type Guard = G;
-    type Node = SortedListNode<T>;
-    type NodePosition = ListNodePosition<T>;
-
-    fn guard(&self) -> &G {
-        &self.guard
-    }
-
-    /// Internal insert that optionally starts from a position.
+impl<T: Ord, G: Guard> SortedList<T, G> {
+    /// Returns the inserted position or the node containing the duplicate.
     ///
-    unsafe fn insert_from_internal(
+    /// # Safety
+    /// Hold this list's pin through the last use of the returned pointers.
+    /// A hint must be a protected node from this list at or before the key.
+    unsafe fn insert_or_find(
         &self,
         key: T,
-        position: Option<&Self::NodePosition>,
-    ) -> Option<Self::NodePosition> {
+        start_node: Option<NodePtr<T>>,
+    ) -> Result<ListNodePosition<T>, NodePtr<T>> {
         // RAII-owned until published: a panic in a user `Eq`/`Ord` comparison below
         // (position search / duplicate checks) frees the node instead of leaking it.
-        // Each early `return None` drops the guard too.
+        // Returning an existing node also drops the unpublished allocation.
         let new = unpublished_node(SortedListNode::new(key));
 
         loop {
             // SAFETY: `new` owns a live, exclusively-owned (unpublished) node.
             let key = unsafe { (*new.as_ptr()).key() };
 
-            let start_node = position.and_then(|pos| pos.start_node());
-
             // Check if start_node itself has the same key (duplicate check for hint-based insert).
             // This prevents inserting duplicates when the hint node IS the duplicate.
             //
+            // LINEARIZABILITY: only a LIVE hint (slot unmarked) proves a duplicate.
+            // A DELETE-marked hint is logically deleted — its key may be absent for
+            // this entire call, so concluding "duplicate" from it alone would not be
+            // linearizable. Keys are immutable, so observing the slot unmarked plus
+            // key equality yields one instant at which the key was present. Any
+            // marked hint (DELETE or UPDATE) falls through to the traversal below,
+            // which handles every case (for UPDATE it finds the live same-key
+            // replacement and still reports the duplicate).
             if let Some(hint) = start_node {
                 let hint = MarkedPtr::unmask(hint);
                 // SAFETY: `hint` is an unmasked, non-null pointer from the caller's position.
                 // The caller holds a guard, ensuring the node remains valid.
                 unsafe {
-                    if !(*hint).is_sentinel() && (*hint).key() == key {
-                        return None; // Duplicate — `new` drops, freeing the unused node.
+                    if !(*hint).is_sentinel()
+                        && !MarkedPtr::new((*hint).get_next()).is_any_marked()
+                        && (*hint).key() == key
+                    {
+                        return Err(hint);
                     }
                 }
             }
@@ -774,7 +712,7 @@ where
                 // `node_location_from_internal` — a valid, unmasked, live node under the guard.
                 unsafe {
                     if (*curr).key() == key {
-                        return None; // Duplicate — `new` drops, freeing the unused node.
+                        return Err(curr);
                     }
                 }
             }
@@ -795,10 +733,29 @@ where
                 // Published: relinquish ownership so the guard does not free the now-live node.
                 let new_node = new.publish();
                 // Return position with predecessor for O(1) batch operations
-                return Some(ListNodePosition::new(pred, new_node));
+                return Ok(ListNodePosition::new(pred, new_node));
             }
             // CAS failed, retry (guard still owns the unpublished node)
         }
+    }
+}
+
+impl<T: Ord, G: Guard> SortedCollectionInternal<T> for SortedList<T, G> {
+    type Guard = G;
+    type Node = SortedListNode<T>;
+    type NodePosition = ListNodePosition<T>;
+
+    fn guard(&self) -> &G {
+        &self.guard
+    }
+
+    unsafe fn insert_from_internal(
+        &self,
+        key: T,
+        position: Option<&Self::NodePosition>,
+    ) -> Option<Self::NodePosition> {
+        // SAFETY: the caller supplies a pinned search position.
+        unsafe { self.insert_or_find(key, position.and_then(ListNodePosition::start_node)) }.ok()
     }
 
     /// Removes a node starting from a position and return position if it existed.
@@ -809,8 +766,15 @@ where
         key: &T,
     ) -> Option<Self::NodePosition> {
         let start_node = position.and_then(|pos| pos.start_node());
-        self.remove_internal(key, start_node)
-            .map(|(pred, curr)| ListNodePosition::new(pred, curr))
+        let (pred, curr) = self.remove_internal(key, start_node)?;
+        // SAFETY: `remove_internal` does not return until `curr` is physically
+        // unreachable. This backend therefore owns its one retirement call;
+        // the caller's pin keeps the returned position readable.
+        unsafe {
+            self.guard
+                .defer_destroy(curr, <Self::Node as CollectionNode<T>>::dealloc_ptr);
+        }
+        Some(ListNodePosition::new(pred, curr))
     }
 
     unsafe fn find_from_internal(
@@ -883,27 +847,22 @@ where
     ///
     /// The caller must hold a pinned epoch guard for the duration of this call.
     unsafe fn first_node_internal(&self) -> Option<*mut Self::Node> {
-        let head = self.head.load(Ordering::Acquire);
-        // SAFETY: `head` was loaded from `self.head` with Acquire ordering. The HEAD sentinel
-        // is allocated in `new()` and never deallocated until `Drop`. Always valid.
-        let mut curr = unsafe { (*head).get_next() };
-
-        while !curr.is_null() {
-            // SAFETY: `curr` is non-null (loop condition) and was reached by following next
-            // pointers from the valid HEAD node. The guard prevents reclamation.
-            let marked = MarkedPtr::new(unsafe { (*curr).get_next() });
-
-            // Unmarked node — this is a live node, return it.
-            // Marked nodes (DELETE or UPDATE) are followed via as_ptr():
-            // DELETE-marked nodes are skipped, UPDATE-marked nodes are followed
-            // to their replacement (forward insertion places it at curr.next).
-            if !marked.is_any_marked() {
-                return Some(curr);
+        // SAFETY: the permanent head sentinel is valid until exclusive drop.
+        let head = unsafe { &*self.head.load(Ordering::Acquire) };
+        let mut first = head.get_next();
+        while !first.is_null() {
+            // SAFETY: the caller's pin protects nodes loaded from HEAD.
+            let next = MarkedPtr::new(unsafe { (*first).get_next() });
+            if !next.is_any_marked() {
+                return Some(first);
             }
-
-            curr = marked.as_ptr();
+            // Validate HEAD before skipping a marked node. A concurrent insert
+            // may have installed a new first element ahead of this one.
+            first = match head.cas_next(first, next.as_ptr()) {
+                Ok(_) => next.as_ptr(),
+                Err(current_first) => current_first,
+            };
         }
-
         None
     }
 
@@ -1072,6 +1031,25 @@ where
     T: Eq + Ord,
     G: Guard,
 {
+    /// Advances from the last inserted or existing node. Without concurrent
+    /// mutation, a batch of `m` items crossing `n` existing nodes takes O(m + n).
+    fn insert_batch<I: OrderedIterator<Item = T>>(&self, iter: I) -> usize {
+        let _guard = self.guard.pin();
+        let mut count = 0;
+        let mut hint = None;
+        for key in iter {
+            // SAFETY: the pin spans the batch. Ordered input makes the previous
+            // key a valid starting point; traversal restarts if its node was deleted.
+            hint = Some(match unsafe { self.insert_or_find(key, hint) } {
+                Ok(inserted) => {
+                    count += 1;
+                    inserted.node_ptr()
+                }
+                Err(existing) => existing,
+            });
+        }
+        count
+    }
 }
 
 // ============================================================================
@@ -1088,13 +1066,6 @@ impl<K: Eq, V> MapNode<K, V> for SortedListNode<Pair<K, V>> {
     fn value(&self) -> Option<&V> {
         Some(&CollectionNode::key(self).value)
     }
-
-    unsafe fn dealloc_ptr(ptr: *mut Self) {
-        // SortedListNode uses Box allocation — delegate to CollectionNode's default.
-        // SAFETY: The caller guarantees `ptr` was allocated via `Box::into_raw` and that
-        // ownership has been transferred (no other references or aliases exist).
-        unsafe { CollectionNode::dealloc_ptr(ptr) }
-    }
 }
 
 // ============================================================================
@@ -1108,11 +1079,11 @@ where
     type Guard = G;
     type Node = SortedListNode<Pair<K, V>>;
 
-    fn guard(&self) -> &Self::Guard {
+    fn guard(&self) -> &G {
         &self.guard
     }
 
-    fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
+    unsafe fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
         // SAFETY: guard pinned by caller (MapCollection::insert).
         let pos = unsafe {
             SortedCollectionInternal::insert_from_internal(self, Pair::new(key, value), None)
@@ -1120,15 +1091,24 @@ where
         pos.map(|p| p.node_ptr())
     }
 
-    fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
-        SortedList::remove_internal(self, key, None).map(|(_, curr)| curr)
+    unsafe fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
+        let (_, curr) = SortedList::remove_internal(self, key, None)?;
+        // SAFETY: the inner removal confirmed that `curr` is unreachable. The
+        // map backend owns retirement; the caller only reads under its pin.
+        unsafe {
+            self.guard.defer_destroy(
+                curr,
+                <Self::Node as CollectionNode<Pair<K, V>>>::dealloc_ptr,
+            );
+        }
+        Some(curr)
     }
 
-    fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
         self.find_by_internal(key)
     }
 
-    fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
+    unsafe fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
     where
         F: FnOnce(&K, &V) -> R,
     {
@@ -1148,7 +1128,7 @@ where
         }
     }
 
-    fn len_internal(&self) -> usize {
+    unsafe fn len_internal(&self) -> usize {
         // Walk the list counting live nodes. A node is live if its own next
         // pointer is unmarked (not DELETE-marked or UPDATE-marked).
         let mut count = 0;
@@ -1169,7 +1149,7 @@ where
         count
     }
 
-    fn update_internal(&self, key: K, value: V) -> bool {
+    unsafe fn update_internal(&self, key: K, value: V) -> bool {
         // SAFETY: guard pinned by caller (MapCollection::update). The replaced node is
         // unlinked AND retired internally by the node-replacement update.
         unsafe {
@@ -1182,17 +1162,52 @@ impl<K, V, G: Guard> MapCollection<K, V> for SortedList<Pair<K, V>, G>
 where
     K: Eq + Ord,
 {
+    fn contains(&self, key: &K) -> bool {
+        facade::contains::<Self, K, V>(self, key)
+    }
+
+    fn insert(&self, key: K, value: V) -> bool {
+        facade::insert::<Self, K, V>(self, key, value)
+    }
+
+    fn find_and_apply<F, R>(&self, key: &K, f: F) -> Option<R>
+    where
+        F: FnOnce(&K, &V) -> R,
+    {
+        facade::find_and_apply::<Self, K, V, F, R>(self, key, f)
+    }
+
+    fn remove(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        let _guard = self.guard.pin();
+        // SAFETY: guard pinned above. `remove_internal` owns retirement and the
+        // returned node remains valid under this pin.
+        let node = unsafe { MapCollectionInternal::remove_internal(self, key) }?;
+        // SAFETY: `node` came from this collection and remains guard-protected.
+        unsafe { MapCollectionInternal::apply_on_internal(self, node, |_, value| value.clone()) }
+    }
+
+    fn update(&self, key: K, value: V) -> bool {
+        facade::update::<Self, K, V>(self, key, value)
+    }
+
     fn is_empty(&self) -> bool {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         // SAFETY: guard pinned above for the duration of this call.
         unsafe { self.first_node_internal() }.is_none()
+    }
+
+    fn len(&self) -> usize {
+        facade::len::<Self, K, V>(self)
     }
 }
 
 impl<T, G> Default for SortedList<T, G>
 where
     T: Eq + Ord,
-    G: Guard,
+    G: Reclaims<T> + Default,
 {
     fn default() -> Self {
         Self::new()
@@ -1248,6 +1263,51 @@ mod tests {
     // Positions must be move-only to prevent stale pointer reuse across guard epochs.
     static_assertions::assert_not_impl_any!(ListNodePosition<i32>: Copy, Clone);
 
+    #[test]
+    fn ordered_batch_advances_past_existing_keys() {
+        use crate::data_structures::ordered_iterator::Ordered;
+        use std::sync::atomic::AtomicUsize;
+
+        static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Clone, PartialEq, Eq)]
+        struct Key(usize);
+
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                COMPARISONS.fetch_add(1, Ordering::Relaxed);
+                self.0.cmp(&other.0)
+            }
+        }
+
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        for n in [1_000, 2_000] {
+            let list = SortedList::<Key, DeferredGuard>::new();
+            assert_eq!(
+                list.insert_batch(Ordered::new((0..n).step_by(2).map(Key))),
+                n / 2
+            );
+            for expected_insertions in [n / 2, 0] {
+                COMPARISONS.store(0, Ordering::Relaxed);
+                assert_eq!(
+                    list.insert_batch(Ordered::new((0..n).map(Key))),
+                    expected_insertions
+                );
+                let comparisons = COMPARISONS.load(Ordering::Relaxed);
+                assert!(
+                    comparisons <= 4 * n,
+                    "{comparisons} ordering comparisons for {n} keys"
+                );
+                assert!(list.iter().map(|key| key.0).eq(0..n));
+            }
+        }
+    }
+
     /// Key type that counts live instances and panics in its comparators on demand.
     /// Lets a leak test prove that a freshly allocated, unpublished node is freed
     /// (its payload dropped, count balanced) when a user `Eq`/`Ord` unwinds.
@@ -1289,6 +1349,172 @@ mod tests {
     }
     static LIVE_KEYS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     static PANIC_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[test]
+    fn unlink_recovery_ignores_changed_key_order() {
+        use std::cell::Cell;
+
+        let list = SortedList::<Cell<i32>, DeferredGuard>::new();
+        assert!(list.insert(Cell::new(20)));
+        SortedCollectionInternal::guard(&list).pin();
+        let original = list.node_location_from_internal(&Cell::new(20), None);
+        assert!(list.insert(Cell::new(10)));
+        let inserted = list.find(&Cell::new(10)).unwrap();
+        inserted.set(30);
+
+        // Model the remover after a second insertion invalidated its predecessor.
+        // SAFETY: this single-threaded test owns the list; DeferredGuard keeps both
+        // nodes alive. The target is the tail and we install its real delete mark.
+        unsafe {
+            let target = &*original.curr;
+            let end = ptr::null_mut();
+            let marked_end = MarkedPtr::new(end).with_mark(true).as_raw();
+            target.cas_next(end, marked_end).unwrap();
+            list.unlink_marked_node(original.pred, original.curr, end, None);
+
+            let first = (*original.pred).get_next();
+            let detached = (*first).get_next().is_null();
+            if detached {
+                CollectionNode::dealloc_ptr(original.curr);
+            } else {
+                // Restore ownership to the list before reporting a regression.
+                target.cas_next(marked_end, end).unwrap();
+            }
+            assert!(detached, "the changed key hid a still-linked target");
+        }
+    }
+
+    #[test]
+    fn unlink_recovery_uses_live_start_node_and_degrades_when_marked() {
+        // Regression test: `unlink_marked_node` must restart from a live
+        // `start_node` (e.g. a SplitOrderedHashMap bucket sentinel) rather than
+        // rescanning from global HEAD, and fall back to HEAD only if `start_node`
+        // itself is marked.
+        let list = SortedList::<i32, DeferredGuard>::new();
+        for k in [10, 50, 60, 70, 80] {
+            assert!(list.insert(k));
+        }
+
+        SortedCollectionInternal::guard(&list).pin();
+        // SAFETY: single-threaded test; DeferredGuard defers all frees until drop.
+        unsafe {
+            // Locate `start_50` and `decoy_loc` first (before marking decoy 10,
+            // since a `None`-hint search from HEAD snips marked nodes).
+            let decoy_loc = list.node_location_from_internal(&10, None);
+            let start_50 = list.node_location_from_internal(&50, None).curr;
+
+            // Leave a marked decoy node right after HEAD (key 10): any scan from
+            // global HEAD will cross and help-snip it.
+            let decoy_next = (*decoy_loc.curr).get_next();
+            (*decoy_loc.curr)
+                .cas_next(
+                    decoy_next,
+                    MarkedPtr::new(decoy_next).with_mark(true).as_raw(),
+                )
+                .expect("mark decoy 10");
+
+            // Locate 60 from `start_50` (does not touch HEAD / decoy 10).
+            let loc_60 = list.node_location_from_internal(&60, Some(start_50));
+            assert_eq!(*(*loc_60.curr).key(), 60);
+
+            // Invalidate `loc_60.pred` (50) by inserting 55 between 50 and 60, so
+            // `unlink_marked_node`'s fast-path CAS fails and enters recovery.
+            assert!(
+                list.insert_from_internal(55, Some(&ListNodePosition::from_node(start_50)))
+                    .is_some()
+            );
+
+            // Precondition: decoy 10 is still linked at HEAD.next.
+            let head = list.head.load(Ordering::Acquire);
+            assert_eq!((*head).get_next(), decoy_loc.curr);
+
+            // Verify `target` is genuinely unreachable from HEAD by pointer identity
+            // before manually freeing it, so any unlink regression fails with an
+            // assertion instead of causing a use-after-free during list teardown.
+            let assert_unlinked =
+                |head: *mut SortedListNode<i32>, target: *mut SortedListNode<i32>, label: &str| {
+                    let mut cur = MarkedPtr::unmask((*head).get_next());
+                    while !cur.is_null() {
+                        assert!(
+                            !std::ptr::eq(cur, target),
+                            "{label} is still reachable from HEAD after unlink_marked_node"
+                        );
+                        cur = MarkedPtr::unmask((*cur).get_next());
+                    }
+                };
+
+            // Mark 60 and recover using `start_node = Some(start_50)`.
+            let succ_60 = (*loc_60.curr).get_next();
+            (*loc_60.curr)
+                .cas_next(succ_60, MarkedPtr::new(succ_60).with_mark(true).as_raw())
+                .expect("mark 60");
+            list.unlink_marked_node(loc_60.pred, loc_60.curr, succ_60, Some(start_50));
+            assert_unlinked(head, loc_60.curr, "node 60");
+            CollectionNode::dealloc_ptr(loc_60.curr);
+
+            // Decoy 10 at HEAD.next must be UNTOUCHED (proving recovery started
+            // at `start_50`, NOT global HEAD).
+            assert_eq!(
+                (*head).get_next(),
+                decoy_loc.curr,
+                "live start_node recovery must not rescan from global HEAD"
+            );
+
+            // Now test the marked-start degradation: mark `start_50` and invalidate
+            // `loc_70.pred` (insert 65 from `start_50`), then recover 70 with `Some(start_50)`.
+            let loc_70 = list.node_location_from_internal(&70, Some(start_50));
+            assert_eq!(*(*loc_70.curr).key(), 70);
+            assert!(
+                list.insert_from_internal(65, Some(&ListNodePosition::from_node(start_50)))
+                    .is_some()
+            );
+            let next_50 = (*start_50).get_next();
+            (*start_50)
+                .cas_next(next_50, MarkedPtr::new(next_50).with_mark(true).as_raw())
+                .expect("mark start_50");
+            let succ_70 = (*loc_70.curr).get_next();
+            (*loc_70.curr)
+                .cas_next(succ_70, MarkedPtr::new(succ_70).with_mark(true).as_raw())
+                .expect("mark 70");
+
+            list.unlink_marked_node(loc_70.pred, loc_70.curr, succ_70, Some(start_50));
+            assert_unlinked(head, loc_70.curr, "node 70");
+            CollectionNode::dealloc_ptr(loc_70.curr);
+
+            // Degrading to HEAD must have unlinked 70 and snipped both marked
+            // nodes (decoy 10 and start_50) along the way.
+            assert_ne!((*head).get_next(), decoy_loc.curr);
+            assert_unlinked(head, decoy_loc.curr, "decoy 10");
+            assert_unlinked(head, start_50, "start_50");
+            CollectionNode::dealloc_ptr(decoy_loc.curr);
+            CollectionNode::dealloc_ptr(start_50);
+            assert_eq!(list.to_vec(), vec![55, 65, 80]);
+        }
+    }
+
+    #[test]
+    fn is_empty_during_front_replacement() {
+        use std::sync::Barrier;
+
+        let list = SortedList::<i32, DeferredGuard>::new();
+        assert!(list.insert(20));
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..20_000 {
+                    assert!(list.insert(10));
+                    assert!(list.delete(&20));
+                    assert!(list.insert(20));
+                    assert!(list.delete(&10));
+                }
+            });
+            start.wait();
+            for _ in 0..80_000 {
+                assert!(!list.is_empty());
+            }
+        });
+    }
 
     #[test]
     fn test_insert_no_leak_when_comparator_panics() {
@@ -1349,11 +1575,12 @@ mod tests {
         }
 
         // Get a pointer to node 50
-        DeferredGuard::pin();
+        // DeferredGuard's token is (), but use the list's stored instance.
+        SortedCollectionInternal::guard(&list).pin();
         // SAFETY: test uses DeferredGuard — all frees deferred to collection drop; single-threaded.
         let node_50 = unsafe { list.find_from_internal(None, &50, true) }.unwrap();
 
-        // Mark node 50 for deletion - use remove_from_internal to get pointer for cleanup
+        // Mark node 50 for deletion. The backend owns deferred retirement.
         // SAFETY: test uses DeferredGuard — all frees deferred to collection drop; single-threaded.
         let deleted_node = unsafe { list.remove_from_internal(None, &50) };
         assert!(deleted_node.is_some());
@@ -1366,14 +1593,10 @@ mod tests {
         assert!(!location.curr.is_null());
         // SAFETY: `location.curr` is non-null (asserted above) and returned by
         // `node_location_from_internal`. The guard is held and the list is alive.
-        // `pos.node_ptr()` is the removed node — we own it and can safely deallocate.
+        // The removed node remains valid because DeferredGuard retains it until
+        // collection drop; the test must not deallocate it manually.
         unsafe {
             assert_eq!(*(*location.curr).key(), 60);
-
-            // Clean up deleted node to avoid memory leak
-            if let Some(pos) = deleted_node {
-                CollectionNode::dealloc_ptr(pos.node_ptr());
-            }
         }
 
         println!("Successfully recovered from marked starting node");
@@ -1389,11 +1612,12 @@ mod tests {
         }
 
         // Get pointer to node 50
-        DeferredGuard::pin();
+        // DeferredGuard's token is (), but use the list's stored instance.
+        SortedCollectionInternal::guard(&list).pin();
         // SAFETY: test uses DeferredGuard — all frees deferred to collection drop; single-threaded.
         let node_50 = unsafe { list.find_from_internal(None, &50, true) }.unwrap();
 
-        // Mark node 50 for deletion - use remove_from_internal to get pointer for cleanup
+        // Mark node 50 for deletion. The backend owns deferred retirement.
         // SAFETY: test uses DeferredGuard — all frees deferred to collection drop; single-threaded.
         let deleted_node = unsafe { list.remove_from_internal(None, &50) };
         assert!(deleted_node.is_some());
@@ -1406,17 +1630,133 @@ mod tests {
         assert!(!location.curr.is_null());
         // SAFETY: `location.curr` is non-null (asserted above) and returned by
         // `node_location_from_internal`. The guard is held and the list is alive.
-        // `pos.node_ptr()` is the removed node — we own it and can safely deallocate.
+        // The removed node remains valid because DeferredGuard retains it until
+        // collection drop; the test must not deallocate it manually.
         unsafe {
             assert_eq!(*(*location.curr).key(), 60);
-
-            // Clean up deleted node to avoid memory leak
-            if let Some(pos) = deleted_node {
-                CollectionNode::dealloc_ptr(pos.node_ptr());
-            }
         }
 
         println!("Successfully handled marked pointer as start_node");
+    }
+
+    /// Run a potentially livelocking regression test on a worker thread with a
+    /// bounded deadline so a regression fails fast instead of hanging the test
+    /// runner (without joining a stalled worker on timeout).
+    fn run_bounded_livelock_test<F: FnOnce() + Send + 'static>(name: &str, f: F) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => handle.join().expect("regression worker panicked"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{name} timed out after 5s (livelock regression)");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Worker panicked before sending; join to surface the panic message.
+                handle.join().expect("regression worker panicked");
+            }
+        }
+    }
+
+    #[test]
+    fn test_find_does_not_livelock_on_marked_start_with_marked_successor() {
+        // Frozen-start livelock regression (starfish-core.77, traversal shape):
+        // a traversal starting from a DELETE-marked hint whose frozen successor
+        // is ALSO marked used to retry forever — the help-snip CASes against the
+        // hint's frozen slot (which can never succeed because marked slots are
+        // terminal), and every `'retry` reproduced the identical state. The fix
+        // degrades a marked start to HEAD. Before the fix this test hangs.
+        run_bounded_livelock_test(
+            "test_find_does_not_livelock_on_marked_start_with_marked_successor",
+            || {
+                let list: SortedList<i32, DeferredGuard> = SortedList::new();
+                for i in [10, 20, 30, 40] {
+                    list.insert(i);
+                }
+
+                SortedCollectionInternal::guard(&list).pin();
+                // SAFETY: test uses DeferredGuard — all frees deferred to collection drop;
+                // single-threaded.
+                let node_10 = unsafe { list.find_from_internal(None, &10, true) }.unwrap();
+                let start_ptr = node_10.node_ptr();
+
+                // Delete 10 first so its slot freezes pointing at 20, then delete 20 so
+                // the hint's frozen successor is itself marked.
+                assert!(list.delete(&10));
+                assert!(list.delete(&20));
+
+                // Search a key past both dead nodes, starting from the dead hint.
+                let location = list.node_location_from_internal(&25, Some(start_ptr));
+                assert!(!location.curr.is_null());
+                // SAFETY: `location.curr` is non-null (asserted above) and returned
+                // unmasked/live by `node_location_from_internal`; DeferredGuard retains
+                // the removed nodes until collection drop.
+                unsafe {
+                    assert_eq!(*(*location.curr).key(), 30);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn test_insert_does_not_livelock_on_marked_start() {
+        // Frozen-start livelock regression (starfish-core.77, insert shape): an
+        // insert whose location traversal returned the marked hint itself as pred
+        // used to CAS against the hint's frozen slot forever. Before the fix this
+        // test hangs.
+        run_bounded_livelock_test("test_insert_does_not_livelock_on_marked_start", || {
+            let list: SortedList<i32, DeferredGuard> = SortedList::new();
+            for i in [10, 20, 30] {
+                list.insert(i);
+            }
+
+            SortedCollectionInternal::guard(&list).pin();
+            // SAFETY: test uses DeferredGuard; single-threaded.
+            let node_10 = unsafe { list.find_from_internal(None, &10, true) }.unwrap();
+            let hint = ListNodePosition::from_node(node_10.node_ptr());
+
+            // Hint node is now DELETE-marked with its slot frozen at 20|DELETE.
+            assert!(list.delete(&10));
+
+            // The insertion point for 15 is immediately after the dead hint: without
+            // the HEAD fallback, pred would be the hint itself.
+            // SAFETY: test uses DeferredGuard; single-threaded.
+            let pos = unsafe { list.insert_from_internal(15, Some(&hint)) };
+            assert!(pos.is_some(), "insert must succeed; 15 is absent");
+            assert_eq!(list.to_vec(), vec![15, 20, 30]);
+        });
+    }
+
+    #[test]
+    fn test_insert_after_delete_with_stale_hint_is_not_a_duplicate() {
+        // False-duplicate regression (starfish-core.78): the hint duplicate
+        // short-circuit used to conclude "duplicate" from a DELETE-marked hint
+        // with an equal key, reporting a logically absent key as already present
+        // (not linearizable: the key was deleted before this insert began).
+        let list: SortedList<i32, DeferredGuard> = SortedList::new();
+        list.insert(10);
+        list.insert(20);
+
+        SortedCollectionInternal::guard(&list).pin();
+        // SAFETY: test uses DeferredGuard; single-threaded.
+        let node_10 = unsafe { list.find_from_internal(None, &10, true) }.unwrap();
+        let hint = ListNodePosition::from_node(node_10.node_ptr());
+
+        assert!(list.delete(&10)); // 10 is now logically absent
+
+        // Re-inserting 10 with the stale equal-key hint must succeed.
+        // SAFETY: test uses DeferredGuard; single-threaded.
+        let pos = unsafe { list.insert_from_internal(10, Some(&hint)) };
+        assert!(
+            pos.is_some(),
+            "key 10 was deleted; insert must not report a duplicate"
+        );
+        assert_eq!(list.to_vec(), vec![10, 20]);
     }
 
     #[test]
@@ -1491,191 +1831,125 @@ mod tests {
     }
 
     // =========================================================================
-    // Update operation tests (UPDATE_MARK)
+    // Set update is a lookup. Exercise UPDATE_MARK through Pair maps below.
     // =========================================================================
 
     #[test]
-    fn test_update_basic() {
-        let list: SortedList<i32, DeferredGuard> = SortedList::new();
-
-        // Insert initial values
-        list.insert(10);
-        list.insert(20);
-        list.insert(30);
-
-        // Verify initial state
-        assert!(list.contains(&10));
-        assert!(list.contains(&20));
-        assert!(list.contains(&30));
-
-        // Update value 20 -> 20 (same key, could be different payload in real use)
-        let result = list.update(20);
-        assert!(result);
-
-        // Value should still be findable
-        assert!(list.contains(&20));
-
-        // List should still contain all values
-        let values = list.to_vec();
-        assert_eq!(values.len(), 3);
-        assert!(values.contains(&10));
-        assert!(values.contains(&20));
-        assert!(values.contains(&30));
-
-        println!("Basic update test passed");
+    fn set_update_checks_presence() {
+        let set: SortedList<i32, DeferredGuard> = SortedList::new();
+        assert!(set.insert(10));
+        assert!(set.update(10));
+        assert!(!set.update(20));
+        assert_eq!(set.to_vec(), vec![10]);
     }
 
-    #[test]
-    fn test_update_not_found() {
-        let list: SortedList<i32, DeferredGuard> = SortedList::new();
+    mod pair_updates {
+        use super::{DeferredGuard, Pair, SortedList};
+        use crate::data_structures::{MapCollection, SortedCollection};
+        use std::sync::Barrier;
+        use std::thread;
 
-        list.insert(10);
-        list.insert(30);
+        type Map = SortedList<Pair<i32, i32>, DeferredGuard>;
 
-        // Try to update non-existent key
-        let result = list.update(20);
-        assert!(!result);
-
-        // List unchanged
-        let values = list.to_vec();
-        assert_eq!(values.len(), 2);
-
-        println!("Update not found test passed");
-    }
-
-    #[test]
-    fn test_update_preserves_order() {
-        let list: SortedList<i32, DeferredGuard> = SortedList::new();
-
-        // Insert in order
-        for i in 0..10 {
-            list.insert(i);
+        #[test]
+        fn replacement_preserves_order_and_size() {
+            let map = Map::default();
+            for key in 0..10 {
+                assert!(MapCollection::insert(&map, key, key));
+            }
+            assert!(!MapCollection::update(&map, 10, 99));
+            assert!(MapCollection::update(&map, 5, 99));
+            assert_eq!(MapCollection::len(&map), 10);
+            let entries: Vec<_> = map.iter().map(|p| (p.key, p.value)).collect();
+            let expected: Vec<_> = (0..10).map(|k| (k, if k == 5 { 99 } else { k })).collect();
+            assert_eq!(entries, expected);
+            assert_eq!(MapCollection::remove(&map, &5), Some(99));
         }
 
-        // Update middle value
-        let result = list.update(5);
-        assert!(result);
-
-        // Verify order preserved
-        let values = list.to_vec();
-        assert_eq!(values.len(), 10);
-        assert_eq!(values, (0..10).collect::<Vec<_>>());
-
-        println!("Update preserves order test passed");
-    }
-
-    #[test]
-    fn test_concurrent_updates() {
-        let list: Arc<SortedList<i32, DeferredGuard>> = Arc::new(SortedList::new());
-        let num_elements = 100;
-
-        // Insert initial elements
-        for i in 0..num_elements {
-            list.insert(i);
-        }
-
-        let num_threads = 4;
-        let updates_per_thread = 50;
-
-        let handles: Vec<_> = (0..num_threads)
-            .map(|_| {
-                let list = Arc::clone(&list);
-                thread::spawn(move || {
-                    for _ in 0..updates_per_thread {
-                        // Update random elements
-                        for j in 0..10 {
-                            let key = j * 10;
-                            list.update(key);
+        #[test]
+        fn concurrent_updates_keep_the_last_value_for_each_key() {
+            let map = Map::default();
+            let start = Barrier::new(4);
+            for key in 0..100 {
+                assert!(MapCollection::insert(&map, key, 0));
+            }
+            thread::scope(|scope| {
+                for worker in 0..4 {
+                    let map = &map;
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        for round in 1..=50 {
+                            for key in (0..100).step_by(10) {
+                                assert!(MapCollection::update(map, key, round * 4 + worker));
+                            }
                         }
+                    });
+                }
+            });
+            for key in 0..100 {
+                let value = map.get(&key).unwrap();
+                if key % 10 == 0 {
+                    // The last write must be a final-round write of some worker.
+                    assert!((200..204).contains(&value));
+                } else {
+                    assert_eq!(value, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn delete_returns_the_winning_value() {
+            let map = Map::default();
+            let start = Barrier::new(2);
+            for key in 0..100 {
+                assert!(MapCollection::insert(&map, key, key));
+            }
+            thread::scope(|scope| {
+                let updates = scope.spawn(|| {
+                    start.wait();
+                    (0..100)
+                        .map(|k| MapCollection::update(&map, k, k + 100))
+                        .collect::<Vec<_>>()
+                });
+                start.wait();
+                let removed: Vec<_> = (0..100).map(|k| MapCollection::remove(&map, &k)).collect();
+                for (key, (updated, removed)) in
+                    (0..100).zip(updates.join().unwrap().into_iter().zip(removed))
+                {
+                    assert_eq!(removed, Some(if updated { key + 100 } else { key }));
+                }
+            });
+            assert_eq!(MapCollection::len(&map), 0);
+            assert!(map.iter().next().is_none());
+        }
+
+        #[test]
+        fn update_succeeds_only_after_insert() {
+            let map = Map::default();
+            let start = Barrier::new(2);
+            let expected = thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for key in 0..100 {
+                        assert!(MapCollection::insert(&map, key, key));
                     }
-                })
-            })
-            .collect();
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // All elements should still exist
-        for i in 0..num_elements {
-            assert!(list.contains(&i));
-        }
-
-        println!("Concurrent updates test passed");
-    }
-
-    #[test]
-    fn test_update_with_concurrent_delete() {
-        let list: Arc<SortedList<i32, DeferredGuard>> = Arc::new(SortedList::new());
-
-        // Insert elements
-        for i in 0..100 {
-            list.insert(i);
-        }
-
-        let list_update = Arc::clone(&list);
-        let list_delete = Arc::clone(&list);
-
-        // One thread updates
-        let update_handle = thread::spawn(move || {
-            for _ in 0..100 {
-                for j in (0..100).step_by(2) {
-                    list_update.update(j);
-                }
+                });
+                start.wait();
+                (0..100)
+                    .map(|key| {
+                        if MapCollection::update(&map, key, key + 100) {
+                            key + 100
+                        } else {
+                            key
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(MapCollection::len(&map), 100);
+            for (key, value) in (0..100).zip(expected) {
+                assert_eq!(map.get(&key), Some(value));
             }
-        });
-
-        // Another thread deletes
-        let delete_handle = thread::spawn(move || {
-            for _ in 0..100 {
-                for j in (1..100).step_by(2) {
-                    list_delete.delete(&j);
-                }
-            }
-        });
-
-        update_handle.join().unwrap();
-        delete_handle.join().unwrap();
-
-        println!("Update with concurrent delete test passed");
-    }
-
-    #[test]
-    fn test_update_with_concurrent_insert() {
-        let list: Arc<SortedList<i32, DeferredGuard>> = Arc::new(SortedList::new());
-
-        // Insert initial elements (even numbers)
-        for i in (0..100).step_by(2) {
-            list.insert(i);
         }
-
-        let list_update = Arc::clone(&list);
-        let list_insert = Arc::clone(&list);
-
-        // One thread updates
-        let update_handle = thread::spawn(move || {
-            for _ in 0..100 {
-                for j in (0..100).step_by(2) {
-                    list_update.update(j);
-                }
-            }
-        });
-
-        // Another thread inserts (odd numbers)
-        let insert_handle = thread::spawn(move || {
-            for j in (1..100).step_by(2) {
-                list_insert.insert(j);
-            }
-        });
-
-        update_handle.join().unwrap();
-        insert_handle.join().unwrap();
-
-        // All numbers 0-99 should exist
-        for i in 0..100 {
-            assert!(list.contains(&i), "Missing key: {}", i);
-        }
-
-        println!("Update with concurrent insert test passed");
     }
 }

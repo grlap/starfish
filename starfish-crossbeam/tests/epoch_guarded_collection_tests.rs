@@ -1,16 +1,59 @@
+use crossbeam_epoch as epoch;
 use rstest::rstest;
 use serial_test::serial;
 use starfish_core::common_tests::sorted_collection_core_tests::*;
+use starfish_core::data_structures::MapCollection;
+use starfish_core::data_structures::MapEntry;
+use starfish_core::data_structures::Pair;
 use starfish_core::data_structures::SkipList;
 use starfish_core::data_structures::SkipTrie;
 use starfish_core::data_structures::SortedCollection;
 use starfish_core::data_structures::SortedList;
+use starfish_core::data_structures::SplitOrderedHashMap;
 use starfish_crossbeam::EpochGuard;
 
 // Type aliases for cleaner test code
 type EpochSortedList = SortedList<i32, EpochGuard>;
 type EpochSkipList = SkipList<i32, EpochGuard>;
 type EpochSkipTrie = SkipTrie<i32, EpochGuard>;
+type EpochHashMap = SplitOrderedHashMap<i32, i32, EpochGuard>;
+type EpochSkipListMap = SkipList<MapEntry<i32, i32>, EpochGuard>;
+type EpochSortedListMap = SortedList<Pair<i32, i32>, EpochGuard>;
+type EpochSkipTrieMap = SkipTrie<Pair<i32, i32>, EpochGuard>;
+
+#[rstest]
+#[serial]
+#[case::split_ordered(EpochHashMap::default())]
+#[case::skip_list(EpochSkipListMap::default())]
+#[case::sorted_list(EpochSortedListMap::default())]
+#[case::skip_trie(EpochSkipTrieMap::default())]
+fn map_remove_with_epoch_guard<C>(#[case] map: C)
+where
+    C: MapCollection<i32, i32>,
+{
+    const KEYS: i32 = 64;
+    const ROUNDS: i32 = 100;
+
+    for round in 0..ROUNDS {
+        for key in 0..KEYS {
+            let value = round * KEYS + key;
+            assert!(MapCollection::insert(&map, key, value));
+        }
+        for key in 0..KEYS {
+            let value = round * KEYS + key;
+            assert_eq!(MapCollection::remove(&map, &key), Some(value));
+            assert!(!MapCollection::contains(&map, &key));
+        }
+
+        // Publish locally deferred node destruction and repeatedly give the
+        // global collector opportunities to advance while the same buckets
+        // are reused in the next round.
+        let guard = epoch::pin();
+        guard.flush();
+    }
+
+    assert_eq!(MapCollection::len(&map), 0);
+}
 
 #[rstest]
 #[serial]
@@ -115,6 +158,42 @@ fn test_iter<C: SortedCollection<i32> + Default>(#[case] collection: C) {
 #[case::skip_trie(EpochSkipTrie::default())]
 fn test_range<C: SortedCollection<i32> + Default>(#[case] collection: C) {
     test_range_operations(&collection);
+}
+
+/// A yielded item owns a nested epoch pin. Dropping the iterator must leave
+/// the current thread pinned until the item itself is dropped.
+#[rstest]
+#[serial]
+#[case::sorted_list(EpochSortedList::default())]
+#[case::skip_list(EpochSkipList::default())]
+#[case::skip_trie(EpochSkipTrie::default())]
+fn iterator_items_own_epoch_pins<C: SortedCollection<i32>>(#[case] collection: C) {
+    assert!(!epoch::is_pinned());
+    assert!(collection.insert(10));
+    assert!(collection.insert(20));
+
+    let mut iter = collection.iter();
+    assert!(epoch::is_pinned());
+    let iter_item = iter.next().expect("iterator should yield the first item");
+    drop(iter);
+    assert!(epoch::is_pinned(), "the detached item must retain its pin");
+    assert!(collection.delete(&10));
+    assert_eq!(*iter_item, 10);
+    drop(iter_item);
+    assert!(!epoch::is_pinned());
+
+    let mut range = collection.range(20..=20);
+    assert!(epoch::is_pinned());
+    let range_item = range.next().expect("range should yield its only item");
+    drop(range);
+    assert!(
+        epoch::is_pinned(),
+        "the detached range item must retain its pin"
+    );
+    assert!(collection.delete(&20));
+    assert_eq!(*range_item, 20);
+    drop(range_item);
+    assert!(!epoch::is_pinned());
 }
 
 // ============================================================================
@@ -318,22 +397,23 @@ fn test_partially_linked_node_cleanup<
 }
 
 // ============================================================================
-// Benchmark hang reproduction tests
+// Set benchmark reproductions exercise membership lookups only.
+// Real value changes are tested below via MapCollection.
 // ============================================================================
 
 type EpochSkipListI64 = SkipList<i64, EpochGuard>;
 
-/// Test that exactly matches the hanging benchmark pattern.
+/// Reproduce the original disjoint-key set benchmark.
 /// Uses SkipList<i64, EpochGuard> - the exact type from the benchmark.
 #[test]
 #[serial]
-fn test_benchmark_hang_reproduction_skiplist() {
+fn test_set_benchmark_disjoint_lookups_skiplist() {
     let list: Arc<EpochSkipListI64> = Arc::new(SkipList::default());
 
     let thread_count = 16;
     let ops_per_thread = 100; // Match benchmark inner loop count
 
-    // Pre-populate with values that each thread will update
+    // Pre-populate with values that each thread will query
     // This is the exact pattern from bench_concurrent_update
     let total_keys = thread_count * 100;
     for i in 0..total_keys {
@@ -346,10 +426,10 @@ fn test_benchmark_hang_reproduction_skiplist() {
         let list_clone = Arc::clone(&list);
         let handle = thread::spawn(move || {
             let base = (t * 100) as i64;
-            // Each thread repeatedly updates its own range of 100 keys
+            // Each thread repeatedly queries its own range of 100 keys
             for _ in 0..ops_per_thread {
                 for j in 0..100i64 {
-                    list_clone.update(base + j);
+                    assert!(list_clone.update(base + j));
                 }
             }
         });
@@ -364,7 +444,7 @@ fn test_benchmark_hang_reproduction_skiplist() {
     for i in 0..total_keys {
         assert!(
             list.contains(&(i as i64)),
-            "Key {} should still exist after updates",
+            "Key {} should still exist after lookups",
             i
         );
     }
@@ -372,11 +452,11 @@ fn test_benchmark_hang_reproduction_skiplist() {
     println!("Benchmark hang reproduction test completed successfully");
 }
 
-/// High contention version - all threads update same 50 keys
+/// High contention version - all threads query the same 50 keys
 /// This matches bench_high_contention_update_skiplist
 #[test]
 #[serial]
-fn test_benchmark_high_contention_skiplist() {
+fn test_set_benchmark_shared_lookups_skiplist() {
     let list: Arc<EpochSkipListI64> = Arc::new(SkipList::default());
 
     let thread_count = 16;
@@ -395,7 +475,7 @@ fn test_benchmark_high_contention_skiplist() {
         let handle = thread::spawn(move || {
             for i in 0..ops_per_thread {
                 let key = (i as i64) % key_range;
-                list_clone.update(key);
+                assert!(list_clone.update(key));
             }
         });
         handles.push(handle);
@@ -409,7 +489,7 @@ fn test_benchmark_high_contention_skiplist() {
     for i in 0..key_range {
         assert!(
             list.contains(&i),
-            "Key {} should still exist after updates",
+            "Key {} should still exist after lookups",
             i
         );
     }
@@ -417,10 +497,10 @@ fn test_benchmark_high_contention_skiplist() {
     println!("High contention benchmark test completed successfully");
 }
 
-/// Extended version that runs longer to increase probability of hitting the hang
+/// Extended run on the same small set of keys.
 #[test]
 #[serial]
-fn test_benchmark_extended_run_skiplist() {
+fn test_set_benchmark_extended_lookups_skiplist() {
     let list: Arc<EpochSkipListI64> = Arc::new(SkipList::default());
 
     let thread_count = 24; // More threads
@@ -440,7 +520,7 @@ fn test_benchmark_extended_run_skiplist() {
             for i in 0..ops_per_thread {
                 for _j in 0..key_range {
                     let key = (i as i64) % key_range;
-                    list_clone.update(key);
+                    assert!(list_clone.update(key));
                 }
             }
         });
@@ -457,66 +537,42 @@ fn test_benchmark_extended_run_skiplist() {
     );
 }
 
-/// Test that forces epoch advancement to trigger memory reclamation
-/// This may expose use-after-free or stale pointer bugs
+/// Exercise actual node replacements and flush each worker's retired nodes.
 #[test]
 #[serial]
 fn test_update_with_epoch_pressure() {
-    use crossbeam_epoch as epoch;
-
-    let list: Arc<EpochSkipListI64> = Arc::new(SkipList::default());
-
-    let thread_count = 16;
-    let ops_per_thread = 1000;
-    let key_range = 50i64;
-
-    // Pre-populate
-    for i in 0..key_range {
-        list.insert(i);
+    let map = SkipList::<Pair<i32, i32>, EpochGuard>::default();
+    let start = std::sync::Barrier::new(16);
+    for key in 0..50 {
+        assert!(MapCollection::insert(&map, key, -1));
     }
-
-    let mut handles = vec![];
-
-    for t in 0..thread_count {
-        let list_clone = Arc::clone(&list);
-        let handle = thread::spawn(move || {
-            for i in 0..ops_per_thread {
-                let key = (i as i64) % key_range;
-                list_clone.update(key);
-
-                // Force epoch advancement periodically to trigger memory reclamation
-                // This increases the chance of exposing use-after-free bugs
-                if t == 0 && i % 100 == 0 {
-                    // Pin and immediately unpin to help advance epoch
-                    let _guard = epoch::pin();
-                    // Trigger garbage collection
-                    unsafe {
-                        epoch::unprotected().flush();
+    std::thread::scope(|scope| {
+        for worker in 0..16 {
+            let map = &map;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for i in 0..1000 {
+                    assert!(MapCollection::update(map, i % 50, i * 16 + worker));
+                    if i % 100 == 99 {
+                        crossbeam_epoch::pin().flush();
                     }
                 }
-            }
-        });
-        handles.push(handle);
+            });
+        }
+    });
+    assert_eq!(MapCollection::len(&map), 50);
+    for key in 0..50 {
+        // Only each worker's final pass can supply the last update.
+        assert_eq!(map.get(&key).unwrap() / 16, 950 + key);
     }
-
-    for handle in handles {
-        handle.join().unwrap();
-    }
-
-    println!("Update with epoch pressure test completed");
 }
 
 #[rstest]
 #[serial]
-#[case::sorted_list(EpochSortedList::default())]
-#[case::skip_list(EpochSkipList::default())]
-#[case::skip_trie(EpochSkipTrie::default())]
-fn stress_concurrent_update_with_timeout<
-    C: SortedCollection<i32> + Default + Send + Sync + 'static,
->(
-    #[case] _collection: C,
-) {
-    use starfish_core::common_tests::sorted_collection_stress_tests::test_concurrent_update_with_timeout;
-
-    test_concurrent_update_with_timeout::<C>();
+#[case::skip_list(EpochSkipListMap::default())]
+#[case::skip_list_pair(SkipList::<Pair<i32, i32>, EpochGuard>::default())]
+#[case::sorted_list(EpochSortedListMap::default())]
+fn update_remove_with_timeout<M: MapCollection<i32, i32> + Send + Sync + 'static>(#[case] map: M) {
+    starfish_core::common_tests::map_collection_core_tests::test_update_remove_with_timeout(map);
 }

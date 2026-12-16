@@ -6,10 +6,9 @@
 //! old node UPDATE), fully unlink the old node, then retire it INTERNALLY. The question this
 //! test answers is whether that is epoch-safe — `pair.rs` historically flagged inline-`V`
 //! node-replacement as suspect, and the analogous *multi-level + helping* SkipList variant
-//! produced a use-after-free. SortedList is single-level, has no helping, and
-//! `unlink_marked_node` provably unlinks the old node before it is returned for deferral, so
-//! the old node is unreachable-from-head before retire and a reader sitting on it follows the
-//! UPDATE mark forward to the live new node.
+//! produced a use-after-free. SortedList traversals can help bypass a
+//! marked node. The successful updater verifies the old node is unlinked
+//! before scheduling destruction, even when a helper did the bypass.
 //!
 //! Readers race the replace+free via `find_and_apply`, which dereferences the node's INLINE
 //! value in place under its pinned guard — exactly the access ASan would flag if the old node
@@ -22,6 +21,12 @@
 //! UPDATE never makes a key appear twice. The iterator checks below therefore assert the STRICT
 //! invariant — exactly KEYS keys, strictly ascending — concurrently with replace+free. Point
 //! reads (`find_and_apply`) also skip marked nodes, so `absent` stays 0.
+//!
+//! ASan invocation (automated via `.github/scripts/check-reclamation-gate.sh`):
+//! ```text
+//! RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p starfish-crossbeam \
+//!   --target x86_64-unknown-linux-gnu --test sorted_list_map_epoch
+//! ```
 
 use starfish_core::data_structures::pair::Pair;
 use starfish_core::data_structures::{MapCollection, SortedCollection, SortedList};
@@ -60,7 +65,7 @@ fn epoch_sorted_map_presence_iter() {
                 s ^= s >> 7;
                 s ^= s << 17;
                 let k = (s % KEYS as u64) as i32;
-                MapCollection::update(&*m, k, s);
+                assert!(MapCollection::update(&*m, k, s));
             }
         }));
     }
@@ -141,7 +146,7 @@ fn epoch_sorted_map_choke() {
             let mut s = 0x1234567u64 ^ (t as u64);
             while !stop.load(Ordering::Relaxed) {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                MapCollection::update(&*m, HOT, s);
+                assert!(MapCollection::update(&*m, HOT, s));
             }
         }));
     }
@@ -187,4 +192,39 @@ fn epoch_sorted_map_choke() {
         keys(&map).len()
     );
     assert!(!fail.load(Ordering::Relaxed));
+}
+
+#[path = "support/skip_list_churn.rs"]
+mod churn;
+
+/// Keep the original never-absent reader tests separate. Here remove and
+/// reinsert may legitimately make the shared keys absent during an update.
+#[test]
+fn epoch_sorted_map_update_remove_insert_churn() {
+    use churn::{CHURN, STABLE};
+    let map = Arc::new(Map::default());
+    for key in 0..STABLE + CHURN {
+        assert!(MapCollection::insert(&*map, key, key as u64));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers = churn::spawn_writers(&map, &stop);
+    // One updater owns each stable key so the next read must see its write.
+    // Churn keys are shared by all updaters and all insert/remove workers.
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let map = &*map;
+            scope.spawn(move || {
+                for i in 0..2048 {
+                    let stable = worker + 4 * (i % (STABLE / 4));
+                    let value = (worker as u64 + 1) << 32 | i as u64;
+                    assert!(MapCollection::update(map, stable, value));
+                    assert_eq!(map.get(&stable), Some(value));
+                    let key = STABLE + (i + worker) % CHURN;
+                    let _ = MapCollection::update(map, key, value);
+                }
+            });
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+    churn::check(&map, writers);
 }

@@ -17,9 +17,9 @@ def resolve_executable(name_or_path: str) -> str | None:
     return shutil.which(name_or_path)
 
 
-def run(repo_root: Path, *args: str) -> None:
+def run(repo_root: Path, *args: str, env: dict[str, str] | None = None) -> None:
     print("+", " ".join(args), flush=True)
-    subprocess.run(args, cwd=repo_root, check=True)
+    subprocess.run(args, cwd=repo_root, env=env, check=True)
 
 
 def ensure_quiche_dependencies() -> None:
@@ -38,13 +38,21 @@ def ensure_quiche_dependencies() -> None:
         raise SystemExit("\n".join(missing))
 
 
+def ensure_loadgen_dependencies() -> None:
+    client = os.environ.get("STARFISH_LOADGEN_BIN", "loadgen-rs")
+    if resolve_executable(client) is None:
+        raise SystemExit(
+            f"missing loadgen executable: {client!r} (set STARFISH_LOADGEN_BIN if needed)"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run the starfish-http HTTP/3 interop tests.",
     )
     parser.add_argument(
         "--lane",
-        choices=("aioquic", "quiche", "all"),
+        choices=("aioquic", "quiche", "loadgen", "all"),
         default="aioquic",
         help="Which external interop lane(s) to run.",
     )
@@ -83,6 +91,18 @@ def main() -> int:
                 "starfish-http",
                 "--test",
                 "h3_interop_quiche",
+            )
+
+        if args.lane in {"loadgen", "all"}:
+            ensure_loadgen_dependencies()
+            run(
+                repo_root,
+                "cargo",
+                "test",
+                "-p",
+                "starfish-http",
+                "--test",
+                "h3_interop_loadgen",
             )
     except subprocess.CalledProcessError as exc:
         return exc.returncode

@@ -1,8 +1,10 @@
 //! Core data structures and utilities for the Starfish runtime.
 //!
-//! Provides lock-free collections (`SkipList`, `SortedList`, `SplitOrderedHashMap`,
-//! `SkipTrie`, `YFastTrie`, `Treap`), the `Guard` trait for pluggable memory reclamation,
-//! and preemptive synchronization primitives (`CountdownEvent`).
+//! [`data_structures::sequential`] provides the `Treap` that the reactor uses
+//! to track pending I/O timeouts.
+//! [`data_structures::concurrent`] groups guard-backed lists, maps and tries
+//! with the segmented MPSC queue. The crate also provides [`Guard`] for
+//! memory reclamation and preemptive synchronization primitives.
 
 pub mod common_tests;
 pub mod data_structures;
@@ -10,7 +12,7 @@ pub mod guard;
 pub mod preemptive_synchronization;
 
 // Re-export guard types for convenience
-pub use guard::{DeferredGuard, DeferredRef, Guard};
+pub use guard::{DeferredGuard, DeferredRef, Guard, Reclaims};
 
 /*
 Task list:

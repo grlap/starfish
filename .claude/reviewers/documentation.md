@@ -14,12 +14,13 @@ Focus: Are docs in sync with the code changes?
    - Is the design doc's Status header updated? (e.g., NOT IMPLEMENTED → IN PROGRESS)
    - Does the implementation match the design, or has it diverged?
 
-4. **Bug tracker updates**: If the change fixes a tracked bug:
-   - Is the bug marked resolved (~~strikethrough~~) in the relevant `docs/bugs.md`?
+4. **Engram issue updates**: If the change fixes a tracked issue:
+   - Is the corresponding Engram issue closed with a useful reason?
+   - Was durable engineering rationale moved into code documentation before closure?
 
 5. **Root README**: If a crate was added/removed, is the root README updated?
 
-6. **DESIGN-INDEX.md**: If a design doc status changed, flag that `/sync-design-index` should be run.
+6. **DESIGN-INDEX.md**: If a design document was added, removed, or changed status, flag that `/sync-design-index` should be run. Do not expect issue counts in documentation; query Engram for live tracker state.
 
 ## What NOT to flag
 

@@ -155,7 +155,7 @@ impl IocpImp {
         }
 
         unsafe {
-            // Ignore the error. We will get the error in IOWaitFuture::is_completed using GetOverlappedResult.
+            // Ignore the error. We will get the error in IOOperationFuture::is_completed using GetOverlappedResult.
             //
             let _ = GetQueuedCompletionStatus(
                 iocp_handle,

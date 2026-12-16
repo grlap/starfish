@@ -19,8 +19,6 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::pin::Pin;
-use std::ptr;
 
 use windows::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, WriteFile};
@@ -28,9 +26,10 @@ use windows::Win32::System::IO::OVERLAPPED;
 use windows::core::HRESULT;
 
 use super::completion_port_io_manager::CompletionPortIOManager;
-use super::io_wait_future::IOWaitFuture;
+use super::io_operation::{submit_and_wait, windows_error_to_io_error};
 use crate::cooperative_io::file_open_options::{AsyncOpenOptions, FileOpenOptions};
-use crate::cooperative_io::io_manager::local_io_manager;
+use crate::cooperative_io::io_deadlines::WaitDeadlines;
+use crate::cooperative_io::io_manager::with_local_io_manager;
 use crate::cooperative_io::io_timeout::IOTimeout;
 
 impl AsyncOpenOptions for OpenOptions {
@@ -42,9 +41,10 @@ impl AsyncOpenOptions for OpenOptions {
 /// Registers a File Handle with IOManager.
 ///
 pub(crate) fn prepare_io_with_file(file: &File) -> Result<(), io::Error> {
-    local_io_manager::<CompletionPortIOManager>().map_or(Ok(()), |io_manager| {
+    with_local_io_manager::<CompletionPortIOManager, _>(|io_manager| {
         io_manager.prepare_io(HANDLE(file.as_raw_handle() as isize))
     })
+    .unwrap_or(Ok(()))
 }
 
 /// Explicit file cursor backing the sequential read/write contract:
@@ -76,6 +76,16 @@ fn set_overlapped_offset(overlapped: &mut OVERLAPPED, offset: u64) {
     overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
 }
 
+// Synchronous success still queues a completion packet. A synchronous
+// failure other than ERROR_IO_PENDING leaves no operation to wait for.
+fn file_submitted(result: windows::core::Result<()>) -> io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_IO_PENDING.0) => Ok(()),
+        Err(error) => Err(windows_error_to_io_error(error)),
+    }
+}
+
 /// Reads data from the specified file.
 /// Returns number of bytes read.
 ///
@@ -89,36 +99,18 @@ pub(crate) async fn read_file(
 
     let mut overlapped = OVERLAPPED::default();
     set_overlapped_offset(&mut overlapped, position.offset);
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future = IOWaitFuture::new(handle, overlapped_ptr, timeout);
-
-    let result = unsafe { ReadFile(handle, Some(buffer), None, Some(overlapped_ptr)) };
-
-    // Don't return early on Ok — even a synchronously-completed call still
-    // queues a completion packet to the port, and the dequeue path resolves
-    // it through this frame's OVERLAPPED → IOWaitFuture (manager invariant 1).
-    //
-    if let Err(error) = result
-        && error.code() != HRESULT::from_win32(ERROR_IO_PENDING.0)
-    {
-        // A synchronous ERROR_HANDLE_EOF means the read never started (no
-        // completion packet will arrive): report it as Ok(0) — POSIX read(2)
-        // semantics, matching the other backends (module docs).
-        if error.code() == HRESULT::from_win32(ERROR_HANDLE_EOF.0) {
-            return Ok(0);
-        }
-
-        return Err(error.into());
-    }
-
-    // SAFETY: `overlapped` and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let transferred = match pinned_io_wait_future.await {
+    let result = submit_and_wait(
+        handle,
+        overlapped,
+        WaitDeadlines::resolve(timeout),
+        |overlapped| {
+            // SAFETY: the parked task retains the file and exclusive buffer borrow
+            // until the backend observes the terminal result.
+            file_submitted(unsafe { ReadFile(handle, Some(buffer), None, Some(overlapped)) })
+        },
+    )
+    .await;
+    let transferred = match result {
         Ok(transferred) => transferred,
         // An overlapped read at/past EOF fails with ERROR_HANDLE_EOF instead
         // of transferring 0 bytes: map to Ok(0) (module docs).
@@ -143,29 +135,16 @@ pub(crate) async fn write_file(
 
     let mut overlapped = OVERLAPPED::default();
     set_overlapped_offset(&mut overlapped, position.offset);
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future = IOWaitFuture::new(handle, overlapped_ptr, timeout);
-
-    let result = unsafe { WriteFile(handle, Some(buffer), None, Some(overlapped_ptr)) };
-
-    // Don't return early on Ok — even a synchronously-completed call still
-    // queues a completion packet to the port, and the dequeue path resolves
-    // it through this frame's OVERLAPPED → IOWaitFuture (manager invariant 1).
-    //
-    if let Err(error) = result
-        && error.code() != HRESULT::from_win32(ERROR_IO_PENDING.0)
-    {
-        return Err(error.into());
-    }
-
-    // SAFETY: `overlapped` and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let transferred = pinned_io_wait_future.await?;
+    let transferred = submit_and_wait(
+        handle,
+        overlapped,
+        WaitDeadlines::resolve(timeout),
+        |overlapped| {
+            // SAFETY: the parked task retains the file and buffer through completion.
+            file_submitted(unsafe { WriteFile(handle, Some(buffer), None, Some(overlapped)) })
+        },
+    )
+    .await?;
     position.advance(transferred)?;
 
     Ok(transferred)

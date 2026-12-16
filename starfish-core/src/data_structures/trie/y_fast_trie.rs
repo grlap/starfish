@@ -233,7 +233,7 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::data_structures::pair::Pair;
-use crate::guard::Guard;
+use crate::guard::{Guard, Reclaims};
 
 pub use super::skip_trie::KeyBits;
 
@@ -385,22 +385,28 @@ pub struct YFastTrie<K, V, G: Guard> {
     bucket_max: usize,
 }
 
+// Retired bucket snapshots own pairs of keys and values. Their enclosing
+// allocations are private to the trie, with the same payload requirements.
 impl<K, V, G> YFastTrie<K, V, G>
 where
     K: KeyBits + Ord + Eq + Clone + Default,
     V: Clone,
-    G: Guard,
+    G: Reclaims<Pair<K, V>>,
 {
     /// Create a new YFastTrie with the default key universe size (2^30).
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    where
+        G: Default,
+    {
         Self::with_universe_size(MAX_U)
     }
 
     /// Create a new YFastTrie with the specified key universe size.
-    pub fn with_universe_size(key_universe_size: usize) -> Self {
-        let key_bits = ceil_log2_capped(key_universe_size);
-        let bucket_max = 4 * key_bits;
-        Self::with_params(key_universe_size, bucket_max)
+    pub fn with_universe_size(key_universe_size: usize) -> Self
+    where
+        G: Default,
+    {
+        Self::with_universe_size_and_guard(key_universe_size, G::default())
     }
 
     /// Create a new YFastTrie with a custom maximum bucket size.
@@ -408,11 +414,37 @@ where
     /// Smaller `bucket_max` means faster CoW clones (less data copied per insert)
     /// but more frequent splits. Larger `bucket_max` means fewer splits but
     /// growing clone costs at scale.
-    pub fn with_bucket_max(bucket_max: usize) -> Self {
-        Self::with_params(MAX_U, bucket_max)
+    pub fn with_bucket_max(bucket_max: usize) -> Self
+    where
+        G: Default,
+    {
+        Self::with_bucket_max_and_guard(bucket_max, G::default())
     }
 
-    fn with_params(key_universe_size: usize, bucket_max: usize) -> Self {
+    /// Create a new YFastTrie using `guard` for memory reclamation.
+    ///
+    /// Use this when the guard carries per-instance context (e.g. a
+    /// domain-aware guard bound to a specific reclamation domain); every pin,
+    /// deferral, and guarded reference of this trie goes through it.
+    pub fn with_guard(guard: G) -> Self {
+        Self::with_universe_size_and_guard(MAX_U, guard)
+    }
+
+    /// Create a YFastTrie with a custom universe and reclamation guard.
+    ///
+    /// The default maximum bucket size is derived from the supplied universe.
+    pub fn with_universe_size_and_guard(key_universe_size: usize, guard: G) -> Self {
+        let bucket_max = 4 * ceil_log2_capped(key_universe_size);
+        Self::with_params_and_guard(key_universe_size, bucket_max, guard)
+    }
+
+    /// Create a YFastTrie with a custom maximum bucket size and reclamation
+    /// guard, using the default key universe size.
+    pub fn with_bucket_max_and_guard(bucket_max: usize, guard: G) -> Self {
+        Self::with_params_and_guard(MAX_U, bucket_max, guard)
+    }
+
+    fn with_params_and_guard(key_universe_size: usize, bucket_max: usize, guard: G) -> Self {
         let key_bits = ceil_log2_capped(key_universe_size);
 
         // Create catch-all bucket covering the entire key space.
@@ -427,13 +459,20 @@ where
 
         YFastTrie {
             reps: AtomicPtr::new(initial_reps),
-            guard: G::default(),
+            guard,
             count: AtomicUsize::new(0),
             key_bits,
             bucket_max,
         }
     }
+}
 
+impl<K, V, G> YFastTrie<K, V, G>
+where
+    K: KeyBits + Ord + Eq + Clone + Default,
+    V: Clone,
+    G: Guard,
+{
     /// Extract the bottom `key_bits` from the order-preserving bit representation.
     #[inline]
     fn key_to_bits(&self, key: &K) -> u64 {
@@ -467,7 +506,7 @@ where
 
     /// Insert a key-value pair. Returns `true` if inserted, `false` if key already exists.
     pub fn insert(&self, key: K, value: V) -> bool {
-        let _epoch = G::pin();
+        let _epoch = self.guard.pin();
         let key_bits = self.key_to_bits(&key);
         // Set to true after a successful CAS that was invalidated by a
         // split race. On retry, finding the key as a "duplicate" means
@@ -573,7 +612,7 @@ where
 
     /// Remove a key and return its value. Returns `None` if key not found.
     pub fn remove(&self, key: &K) -> Option<V> {
-        let _epoch = G::pin();
+        let _epoch = self.guard.pin();
         let key_bits = self.key_to_bits(key);
 
         loop {
@@ -653,7 +692,7 @@ where
 
     /// Check if a key exists (lock-free, retries on frozen bucket).
     pub fn contains_key(&self, key: &K) -> bool {
-        let _epoch = G::pin();
+        let _epoch = self.guard.pin();
         let key_bits = self.key_to_bits(key);
 
         loop {
@@ -691,7 +730,7 @@ where
     where
         F: Fn(&K, &V) -> R,
     {
-        let _epoch = G::pin();
+        let _epoch = self.guard.pin();
         let key_bits = self.key_to_bits(key);
 
         loop {
@@ -925,7 +964,7 @@ impl<K, V, G> Default for YFastTrie<K, V, G>
 where
     K: KeyBits + Ord + Eq + Clone + Default,
     V: Clone,
-    G: Guard,
+    G: Reclaims<Pair<K, V>> + Default,
 {
     fn default() -> Self {
         Self::new()

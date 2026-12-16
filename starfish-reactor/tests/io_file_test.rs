@@ -1,8 +1,9 @@
 use std::fs::{self, OpenOptions};
 
-use starfish_reactor::cooperative_io::async_read::AsyncReadExtension;
+use starfish_reactor::cooperative_io::async_read::{AsyncRead, AsyncReadExtension};
 use starfish_reactor::cooperative_io::async_write::AsyncWriteExtension;
 use starfish_reactor::cooperative_io::file_open_options::AsyncOpenOptions;
+use starfish_reactor::cooperative_io::io_timeout::IOTimeout;
 
 use starfish_core::preemptive_synchronization::future_extension::FutureExtension;
 use starfish_reactor::reactor::Reactor;
@@ -47,9 +48,12 @@ async fn read_files_async(file_path: String) -> bool {
         assert_eq!(written, buffer.len());
     }
 
-    let reactor = Reactor::local_instance();
-    let result_wait_1 = reactor.spawn(read_file_async(file_path.clone()));
-    let result_wait_2 = reactor.spawn(read_file_async(file_path.clone()));
+    let (result_wait_1, result_wait_2) = Reactor::with_local(|reactor| {
+        (
+            reactor.spawn(read_file_async(file_path.clone())),
+            reactor.spawn(read_file_async(file_path.clone())),
+        )
+    });
 
     result_wait_1.await;
     result_wait_2.await;
@@ -66,7 +70,7 @@ async fn read_files_async(file_path: String) -> bool {
 
 #[test]
 fn test_file_read() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     let result_future = reactor.spawn_with_result(read_files_async("buffer.temp_1".to_string()));
 
@@ -137,11 +141,11 @@ async fn sequential_write_then_read_async(file_path: String) -> bool {
     true
 }
 
-/// Regression test for the offset-0 file I/O bug (Linux #51 / Windows #49):
-/// repeated reads/writes on the same `File` must follow the file position.
+/// Regression test for the former offset-0 file I/O behavior: repeated
+/// reads/writes on the same `File` must follow the file position.
 #[test]
 fn test_sequential_writes_and_reads_advance_file_position() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     let result_future = reactor.spawn_with_result(sequential_write_then_read_async(
         "buffer.temp_seq".to_string(),
@@ -152,10 +156,122 @@ fn test_sequential_writes_and_reads_advance_file_position() {
     assert!(result_future.unwrap_result());
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn check_cancelled_file_io(reactor: Reactor, backend: &str) {
+    use std::task::{Context, Waker};
+
+    let path = format!("buffer.cancelled_{}_{backend}", std::process::id());
+    let task = reactor.spawn_with_result(async move {
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .as_async_io()
+                .open(&path)
+                .unwrap();
+            {
+                let mut first = std::pin::pin!(file.write(b"discarded"));
+                assert!(
+                    first
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            file.write_all(b"ok").await.unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"ok");
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .as_async_io()
+                .open(&path)
+                .unwrap();
+            let mut buffer = [0; 8];
+            {
+                let mut first = std::pin::pin!(file.read(&mut buffer));
+                assert!(
+                    first
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            let n = file.read(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], b"ok");
+            assert_eq!(file.read(&mut buffer).await.unwrap(), 0);
+        }
+        fs::remove_file(path).unwrap();
+    });
+    reactor.run();
+    task.unwrap_result();
+}
+
+#[test]
+fn dropping_file_io_before_registration_preserves_contents_and_cursor() {
+    check_cancelled_file_io(Reactor::new(), "default");
+}
+
+#[cfg(windows)]
+#[test]
+fn polling_file_drop_before_registration() {
+    use starfish_reactor::cooperative_io::pooling_io_manager::PoolingIOManagerCreateOptions;
+    check_cancelled_file_io(
+        Reactor::try_new_with_io_manager(PoolingIOManagerCreateOptions::new()).unwrap(),
+        "polling",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn expired_regular_file_operations_preserve_cursor_and_contents() {
+    use starfish_reactor::cooperative_io::async_write::AsyncWrite;
+    use std::io::ErrorKind;
+    use std::time::SystemTime;
+
+    let reactor = Reactor::new();
+    let task = reactor.spawn_with_result(async {
+        let path = format!("buffer.expired_{}", std::process::id());
+        fs::write(&path, b"abcd").unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .as_async_io()
+            .open(&path)
+            .unwrap();
+        let expired = Some(IOTimeout::at_time(SystemTime::UNIX_EPOCH));
+        let mut bytes = [0; 4];
+        let error = file
+            .read_with_timeout(&mut bytes, &expired)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(bytes, [0; 4]);
+        let error = file.write_with_timeout(b"xx", &expired).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        let budget = Some(IOTimeout::from_duration(std::time::Duration::from_secs(5)));
+        file.read_exact_with_timeout(&mut bytes, &budget)
+            .await
+            .unwrap();
+        assert_eq!(&bytes, b"abcd");
+        assert_eq!(fs::read(&path).unwrap(), b"abcd");
+        assert_eq!(
+            file.read_with_timeout(&mut bytes, &expired)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TimedOut
+        );
+        drop(file);
+        fs::remove_file(path).unwrap();
+    });
+    reactor.run();
+    task.unwrap_result();
+}
+
 async fn read_to_eof_async(file_path: String) -> bool {
     _ = fs::remove_file(&file_path);
 
+    let timeout = Some(IOTimeout::from_duration(std::time::Duration::from_secs(5)));
     let payload: Vec<u8> = vec![0xCC; 4096];
 
     {
@@ -167,6 +283,10 @@ async fn read_to_eof_async(file_path: String) -> bool {
             .open(file_path.clone())
             .expect("failed to create a file");
 
+        assert_eq!(
+            file.read_with_timeout(&mut [0; 1], &timeout).await.unwrap(),
+            0
+        );
         file.write_all(&payload).await.expect("write failed");
     }
 
@@ -180,11 +300,13 @@ async fn read_to_eof_async(file_path: String) -> bool {
             .expect("failed to open the file");
 
         let mut buffer = vec![0u8; payload.len()];
-        file.read_exact(&mut buffer).await.expect("read failed");
+        file.read_exact_with_timeout(&mut buffer, &timeout)
+            .await
+            .expect("read failed");
         assert_eq!(buffer, payload);
 
         let eof_read = file
-            .read(&mut buffer)
+            .read_with_timeout(&mut buffer, &timeout)
             .await
             .expect("read at EOF must not error");
         assert_eq!(eof_read, 0, "read at EOF must return 0 bytes");
@@ -195,16 +317,10 @@ async fn read_to_eof_async(file_path: String) -> bool {
     true
 }
 
-/// Reading at EOF must return `Ok(0)` — POSIX `read(2)` semantics, which the
-/// Linux backend inherits from the kernel file position and Windows must map
-/// from `ERROR_HANDLE_EOF` (an overlapped read at/past EOF *fails* instead of
-/// returning 0 bytes). Only reachable in normal sequential reading since file
-/// positions advance (the #49/#51 fixes). Excluded on macOS until the EOF
-/// continuation-loop bug (#48) is fixed.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// A read at EOF completes successfully with zero bytes on every backend.
 #[test]
 fn test_read_at_eof_returns_zero() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     let result_future = reactor.spawn_with_result(read_to_eof_async("buffer.temp_eof".to_string()));
 
@@ -219,7 +335,7 @@ fn test_file_read_with_pooling_port_io_manager() {
     use starfish_reactor::cooperative_io::pooling_io_manager::PoolingIOManagerCreateOptions;
 
     let create_options = PoolingIOManagerCreateOptions::new();
-    let mut reactor = Reactor::try_new_with_io_manager(create_options).unwrap();
+    let reactor = Reactor::try_new_with_io_manager(create_options).unwrap();
 
     let result_future = reactor.spawn_with_result(read_files_async("buffer.temp_2".to_string()));
 

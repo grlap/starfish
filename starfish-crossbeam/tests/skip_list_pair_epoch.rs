@@ -25,6 +25,12 @@
 //! value in place under a pinned guard — exactly the access ASan flags if the
 //! old node is freed while reachable. The delete-loses-to-UPDATE retry
 //! is exercised continuously by the churn test's remove/update races.
+//!
+//! ASan invocation (automated via `.github/scripts/check-reclamation-gate.sh`):
+//! ```text
+//! RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p starfish-crossbeam \
+//!   --target x86_64-unknown-linux-gnu --test skip_list_pair_epoch
+//! ```
 
 use starfish_core::data_structures::pair::Pair;
 use starfish_core::data_structures::sorted::skip_list::SkipList;
@@ -64,7 +70,7 @@ fn epoch_skiplist_pair_presence_iter() {
                 s ^= s >> 7;
                 s ^= s << 17;
                 let k = (s % KEYS as u64) as i32;
-                MapCollection::update(&*m, k, s);
+                assert!(MapCollection::update(&*m, k, s));
             }
         }));
     }
@@ -148,7 +154,7 @@ fn epoch_skiplist_pair_choke() {
             let mut s = 0x1234567u64 ^ (t as u64);
             while !stop.load(Ordering::Relaxed) {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                MapCollection::update(&*m, HOT, s);
+                assert!(MapCollection::update(&*m, HOT, s));
             }
         }));
     }
@@ -195,6 +201,9 @@ fn epoch_skiplist_pair_choke() {
     assert_eq!(keys(&map).len(), N as usize);
 }
 
+#[path = "support/skip_list_churn.rs"]
+mod churn;
+
 /// The full interaction matrix under real reclamation: `update` (splice) racing
 /// `remove` (DELETE mark + lost-to-update retry) racing `insert` (same keys) — plus the
 /// deferred-teardown handoffs and equal-key zombie runs those races create.
@@ -204,14 +213,12 @@ fn epoch_skiplist_pair_choke() {
 ///   a delete losing to an update must retry onto the replacement, never
 ///   report the key absent, and churn on other keys must not make a
 ///   stable key vanish.
-/// - CHURN keys at quiescence: `initial + inserts_ok - removes_ok == present`
-///   (a lost insert/update, double-remove, or remove-of-replaced-node
-///   accounting error breaks the balance).
+/// - Every churn key undergoes repeated successful removals and insertions.
+///   Per-key accounting must agree with membership, length and sorted iteration.
 /// - Iteration stays strictly sorted (zombie runs never surface).
 #[test]
 fn epoch_skiplist_pair_update_remove_insert_churn() {
-    const STABLE: i32 = 256;
-    const CHURN: i32 = 64; // keys STABLE..STABLE+CHURN
+    use churn::{CHURN, STABLE};
     const SECS: u64 = 6;
     let map = Arc::new(Map::default());
     for k in 0..(STABLE + CHURN) {
@@ -220,8 +227,6 @@ fn epoch_skiplist_pair_update_remove_insert_churn() {
     let stop = Arc::new(AtomicBool::new(false));
     let fail = Arc::new(AtomicBool::new(false));
     let absent_stable = Arc::new(AtomicU64::new(0));
-    let inserts_ok = Arc::new(AtomicU64::new(0));
-    let removes_ok = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
 
     // Updaters: hammer BOTH stable and churn keys (update racing remove).
@@ -242,30 +247,7 @@ fn epoch_skiplist_pair_update_remove_insert_churn() {
             }
         }));
     }
-    // Removers + re-inserters on churn keys: remove marks the carrier (retrying
-    // past lost-to-update splices); insert snips/resolves zombie blockers.
-    for t in 0..6 {
-        let (m, stop, ins, rem) = (
-            map.clone(),
-            stop.clone(),
-            inserts_ok.clone(),
-            removes_ok.clone(),
-        );
-        handles.push(std::thread::spawn(move || {
-            let mut s = 0xDEADBEEFu64 ^ ((t as u64) << 32);
-            while !stop.load(Ordering::Relaxed) {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let k = STABLE + (s % CHURN as u64) as i32;
-                if s & 1 == 0 {
-                    if MapCollection::remove(&*m, &k).is_some() {
-                        rem.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else if MapCollection::insert(&*m, k, s) {
-                    ins.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }));
-    }
+    let writers = churn::spawn_writers(&map, &stop);
     // Readers: stable keys must never read absent; churn keys exercise reads
     // racing splice/mark/teardown; iterators check sortedness throughout.
     for r in 0..6 {
@@ -317,27 +299,10 @@ fn epoch_skiplist_pair_update_remove_insert_churn() {
         h.join().unwrap();
     }
 
-    // Quiescent accounting on churn keys: initial + inserts_ok - removes_ok == present.
-    let present_churn = (STABLE..STABLE + CHURN)
-        .filter(|k| MapCollection::contains(&*map, k))
-        .count() as i64;
-    let expected = CHURN as i64 + inserts_ok.load(Ordering::Relaxed) as i64
-        - removes_ok.load(Ordering::Relaxed) as i64;
-    let fv = keys(&map);
-    let sorted_ok = fv.windows(2).all(|w| w[0] < w[1]);
-    eprintln!(
-        "[SKIPLIST PAIR CHURN {SECS}s] absent_stable={} inserts_ok={} removes_ok={} present_churn={present_churn} expected={expected} sorted_ok={sorted_ok}",
-        absent_stable.load(Ordering::Relaxed),
-        inserts_ok.load(Ordering::Relaxed),
-        removes_ok.load(Ordering::Relaxed),
-    );
+    churn::check(&map, writers);
+    assert_eq!(absent_stable.load(Ordering::Relaxed), 0);
     assert!(
         !fail.load(Ordering::Relaxed),
-        "stable-key / sortedness invariant violated"
+        "stable-key or iteration invariant violated"
     );
-    assert_eq!(
-        present_churn, expected,
-        "insert/remove accounting unbalanced"
-    );
-    assert!(sorted_ok, "iteration order corrupted");
 }

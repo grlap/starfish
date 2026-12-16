@@ -108,7 +108,10 @@ pub enum Frame {
 impl Frame {
     /// Returns true if this frame is ack-eliciting (RFC 9000 §13.2.1).
     pub fn is_ack_eliciting(&self) -> bool {
-        !matches!(self, Frame::Ack(_) | Frame::Padding)
+        !matches!(
+            self,
+            Frame::Ack(_) | Frame::Padding | Frame::ConnectionClose { .. }
+        )
     }
 
     /// Returns true if this frame should be retransmitted when its packet is lost.
@@ -922,5 +925,12 @@ mod tests {
         .is_ack_eliciting());
         assert!(Frame::Ping.is_ack_eliciting());
         assert!(Frame::HandshakeDone.is_ack_eliciting());
+        assert!(!Frame::ConnectionClose {
+            is_transport: false,
+            error_code: 0,
+            frame_type: None,
+            reason: Vec::new(),
+        }
+        .is_ack_eliciting());
     }
 }

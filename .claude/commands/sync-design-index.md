@@ -4,7 +4,8 @@ Regenerate `docs/DESIGN-INDEX.md` by scanning the entire workspace.
 
 Glob for markdown files in:
 - `*/docs/*.md` (per-crate docs directories)
-- Root-level `.md` files: `bug.md`, `docs/raft.md`
+- `docs/DESIGN.md` and `docs/VERIFICATION.md` (workspace-level overviews)
+- `docs/proposal/*.md` (workspace-level proposals)
 
 Exclude: `README.md`, `CLAUDE.md`, `.claude/` directory, `docs/ARCHITECTURE.md`, `docs/DESIGN-INDEX.md` itself.
 
@@ -14,14 +15,14 @@ Read each markdown file and extract:
 
 1. **Title**: First `#` heading
 2. **Crate**: Infer from directory path (e.g., `starfish-core/docs/` → core)
-3. **Category**: One of: Design, Feature Design, Plan, Analysis, Bug Tracker, Benchmark, Reference
+3. **Category**: One of: Design, Feature Design, Plan, Analysis, Benchmark, Reference
 4. **Status**: Look for explicit `**Status:**` header first. If absent, infer:
    - Contains "NOT IMPLEMENTED" or "Proposal" → NOT IMPLEMENTED
    - Contains phase markers with some done → PARTIAL
    - Describes existing code with references to real files → IMPLEMENTED
-   - Bug tracker files → N/A (use open/resolved counts instead)
 5. **Key files**: Source files referenced in the document
-6. **For bug trackers**: Count items. ~~Strikethrough~~ titles = resolved. Everything else = open.
+
+Do not query Engram or write issue counts into the design index. Tracker state changes independently and belongs only in Engram.
 
 ## Step 3: Generate DESIGN-INDEX.md
 
@@ -38,12 +39,6 @@ Write `docs/DESIGN-INDEX.md` with this structure:
 |-----|-------|--------|----------|-----------|
 | [Title](relative/path.md) | crate | STATUS | Category | `file.rs` |
 
-## Bug Trackers
-
-| File | Crate | Open | Resolved |
-|------|-------|------|----------|
-| [path](relative/path.md) | crate | N | M |
-
 ## Reference Documents
 
 | Doc | Crate | Category |
@@ -51,7 +46,7 @@ Write `docs/DESIGN-INDEX.md` with this structure:
 | [Title](relative/path.md) | crate | Category |
 ```
 
-Use relative paths from the `docs/` directory (e.g., `../starfish-core/docs/bugs.md`).
+Issue trackers and Engram backlog counts must not appear in `DESIGN-INDEX.md`.
 
 ## Step 4: Report changes
 

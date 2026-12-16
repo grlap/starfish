@@ -1,0 +1,7 @@
+name = "starfishVerification"
+version = "0.1.0"
+defaultTargets = ["Starfish"]
+
+[[lean_lib]]
+name = "Starfish"
+moreLeanArgs = ["-DwarningAsError=true"]

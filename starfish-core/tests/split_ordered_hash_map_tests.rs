@@ -185,7 +185,7 @@ mod stress_tests {
     #[test]
     fn test_stress_rapid_resize() {
         // Force many resize operations
-        let map: Arc<DeferredHashMap<usize, usize>> = Arc::new(SplitOrderedHashMap::new());
+        let map: Arc<DeferredHashMap<usize, u64>> = Arc::new(SplitOrderedHashMap::new());
         let num_threads = 1;
         let num_insertions = 100000;
 
@@ -197,7 +197,7 @@ mod stress_tests {
                     let end = start + num_insertions;
 
                     for i in start..end {
-                        map.insert(i, i * i);
+                        map.insert(i, (i as u64).pow(2));
                     }
                 })
             })
@@ -210,9 +210,8 @@ mod stress_tests {
         // Verify all insertions succeeded
         assert_eq!(map.len(), num_threads * num_insertions);
 
-        // Spot check some values
-        for i in (0..num_threads * num_insertions).step_by(1000) {
-            assert_eq!(map.get(&i), Some(i * i));
+        for i in 0..num_threads * num_insertions {
+            assert_eq!(map.get(&i), Some((i as u64).pow(2)));
         }
     }
 

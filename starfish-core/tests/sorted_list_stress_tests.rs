@@ -20,40 +20,37 @@ mod sorted_list_stress_tests {
     fn test_sorted_list_concurrent_insert_remove_same_values() {
         let list = create_test_list();
         let num_threads = 32;
-        let values_per_thread = 100;
-
+        const KEYS: usize = 100;
+        let start = Arc::new(Barrier::new(num_threads));
         let handles: Vec<_> = (0..num_threads)
             .map(|_| {
                 let list = Arc::clone(&list);
+                let start = start.clone();
                 thread::spawn(move || {
-                    for round in 0..10 {
-                        for i in 0..values_per_thread {
-                            list.insert(i);
+                    let mut balance = [0i32; KEYS];
+                    start.wait();
+                    for _ in 0..10 {
+                        for (key, count) in balance.iter_mut().enumerate() {
+                            *count += i32::from(list.insert(key));
                         }
-
-                        for i in 0..values_per_thread {
-                            list.delete(&i);
-                        }
-
-                        if round % 3 == 0 {
-                            let vec = list.to_vec();
-                            assert!(vec.len() <= values_per_thread * num_threads);
+                        for (key, count) in balance.iter_mut().enumerate() {
+                            *count -= i32::from(list.delete(&key));
                         }
                     }
+                    balance
                 })
             })
             .collect();
 
+        let mut total = [0i32; KEYS];
         for handle in handles {
-            handle.join().unwrap();
+            for (net, count) in total.iter_mut().zip(handle.join().unwrap()) {
+                *net += count;
+            }
         }
-
-        thread::sleep(Duration::from_millis(100));
-        let final_vec = list.to_vec();
-        println!(
-            "Final list size after concurrent insert/remove: {}",
-            final_vec.len()
-        );
+        // Every worker's last call per key is delete.
+        assert_eq!(total, [0; KEYS]);
+        assert!(list.to_vec().is_empty());
     }
 
     #[test]
@@ -100,63 +97,8 @@ mod sorted_list_stress_tests {
 
     #[test]
     fn test_sorted_list_find_during_modifications() {
-        let list = create_test_list();
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let find_success = Arc::new(AtomicUsize::new(0));
-        let find_failure = Arc::new(AtomicUsize::new(0));
-
-        for i in 0..1000 {
-            list.insert(i * 2);
-        }
-
-        let mut handles = vec![];
-        for t in 0..8 {
-            let list = Arc::clone(&list);
-            let stop = Arc::clone(&stop_flag);
-            handles.push(thread::spawn(move || {
-                let mut i = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    let val = t * 10000 + i;
-                    if i % 2 == 0 {
-                        list.insert(val);
-                    } else {
-                        list.delete(&val);
-                    }
-                    i += 1;
-                }
-            }));
-        }
-
-        for _ in 0..16 {
-            let list = Arc::clone(&list);
-            let stop = Arc::clone(&stop_flag);
-            let success = Arc::clone(&find_success);
-            let failure = Arc::clone(&find_failure);
-            handles.push(thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    for i in 0..2000 {
-                        if list.contains(&i) {
-                            success.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            failure.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }));
-        }
-
-        thread::sleep(Duration::from_secs(3));
-        stop_flag.store(true, Ordering::Relaxed);
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        println!(
-            "Find success: {}, Find failure: {}",
-            find_success.load(Ordering::Relaxed),
-            find_failure.load(Ordering::Relaxed)
-        );
+        use starfish_core::common_tests::sorted_collection_stress_tests::test_find_during_modifications;
+        test_find_during_modifications::<SortedList<i32, DeferredGuard>>();
     }
 
     #[test]
@@ -357,7 +299,7 @@ mod sorted_list_stress_tests {
         // Phase 3: Verify logical deletion
         // All deleted nodes should be marked and skipped by to_vec()
         let remaining = list.to_vec();
-        println!("Remaining nodes after deletion: {:?}", &remaining);
+        println!("Remaining nodes after deletion: {:?}", remaining);
 
         assert_eq!(
             remaining.len(),
@@ -488,10 +430,9 @@ mod intense_stress_tests {
     use starfish_core::data_structures::{SortedCollection, SortedList};
 
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::{Duration, Instant};
 
     // Type alias for cleaner test code
     type DeferredSortedList = SortedList<usize, DeferredGuard>;
@@ -548,25 +489,19 @@ mod intense_stress_tests {
 
     #[test]
     #[serial]
-    fn test_linearizability_stress() {
-        // Test that operations appear to take effect atomically
+    fn test_disjoint_key_visibility() {
         let list = create_test_list();
         let num_threads = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2);
         let num_ops = 10000;
 
-        // Track operation history for linearizability checking
-        let history = Arc::new(parking_lot::Mutex::new(Vec::new()));
-
         let handles: Vec<_> = (0..num_threads)
             .map(|t| {
                 let list = Arc::clone(&list);
-                let history = Arc::clone(&history);
                 thread::spawn(move || {
                     for i in 0..num_ops {
                         let key = t * num_ops + i;
-                        let start = Instant::now();
 
                         // Insert must return true for new key
                         let inserted = list.insert(key);
@@ -581,9 +516,6 @@ mod intense_stress_tests {
 
                         // After delete, must not be findable
                         assert!(!list.contains(&key), "Key {} found after delete", key);
-
-                        let end = Instant::now();
-                        history.lock().push((t, key, start, end));
                     }
                 })
             })
@@ -593,138 +525,15 @@ mod intense_stress_tests {
             handle.join().unwrap();
         }
 
-        println!(
-            "Linearizability test completed with {} operations",
-            history.lock().len()
-        );
+        assert!(list.to_vec().is_empty());
     }
 
     #[test]
     #[serial]
     fn test_progress_guarantee() {
-        // Test lock-freedom: at least one thread makes progress
-        let list = create_test_list();
-
-        let num_threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-
-        let progress_counters: Vec<_> = (0..num_threads)
-            .map(|_| Arc::new(AtomicUsize::new(0)))
-            .collect();
-
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let handles: Vec<_> = (0..num_threads)
-            .enumerate()
-            .map(|(t, _)| {
-                let list = Arc::clone(&list);
-                let counter = Arc::clone(&progress_counters[t]);
-                let stop = Arc::clone(&stop);
-                thread::spawn(move || {
-                    let mut i = 0;
-                    while !stop.load(Ordering::Relaxed) {
-                        let key = t * 1_000_000 + i; // Unique keys per thread
-
-                        if list.insert(key) {
-                            counter.fetch_add(1, Ordering::Relaxed);
-                        }
-
-                        if list.delete(&key) {
-                            counter.fetch_add(1, Ordering::Relaxed);
-                        }
-
-                        i += 1;
-                    }
-                })
-            })
-            .collect();
-
-        // Let threads run for a fixed time
-        thread::sleep(Duration::from_secs(5));
-        stop.store(true, Ordering::Relaxed);
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Verify at least one thread made significant progress
-        let max_progress = progress_counters
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .max()
-            .unwrap();
-
-        assert!(
-            max_progress > 1000,
-            "No thread made sufficient progress (max: {})",
-            max_progress
-        );
-
-        // Check that most threads made some progress (lock-freedom)
-        let threads_with_progress = progress_counters
-            .iter()
-            .filter(|c| c.load(Ordering::Relaxed) > 0)
-            .count();
-
-        assert!(
-            threads_with_progress > num_threads / 2,
-            "Too few threads made progress: {}/{}",
-            threads_with_progress,
-            num_threads
-        );
-    }
-
-    #[test]
-    fn test_memory_stress() {
-        // Stress test memory by creating and deleting many nodes
-        let list = create_test_list();
-        let num_threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-
-        let num_iterations = 1000;
-        let batch_size = 1000;
-
-        let handles: Vec<_> = (0..num_threads)
-            .map(|t| {
-                let list = Arc::clone(&list);
-                thread::spawn(move || {
-                    for iteration in 0..num_iterations {
-                        let base = t * 1000000 + iteration * batch_size;
-
-                        // Insert a batch
-                        for i in 0..batch_size {
-                            list.insert(base + i);
-                        }
-
-                        // Delete the batch
-                        for i in 0..batch_size {
-                            list.delete(&(base + i));
-                        }
-
-                        // Verify list doesn't grow unbounded
-                        if iteration % 100 == 0 {
-                            let size = list.to_vec().len();
-                            assert!(
-                                size < batch_size * num_threads,
-                                "List growing unbounded: size = {}",
-                                size
-                            );
-                        }
-                    }
-                })
-            })
-            .collect();
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Final check - should be empty or very small
-        let final_size = list.to_vec().len();
-        println!("Final size after memory stress: {}", final_size);
-        assert!(final_size < 100, "Too many nodes remaining: {}", final_size);
+        use starfish_core::common_tests::sorted_collection_stress_tests::check_progress;
+        let workers = thread::available_parallelism().map_or(2, |n| n.get());
+        check_progress::<DeferredSortedList, usize>(workers, 1000);
     }
 
     #[test]

@@ -27,8 +27,9 @@ pub trait CongestionController: std::fmt::Debug {
     /// `sent_time` is when the lost packet was originally sent (for recovery period check).
     fn on_loss(&mut self, bytes: usize, sent_time: Instant, now: Instant);
 
-    /// Called when an acknowledged ECN-capable packet is reported as CE-marked.
-    /// `sent_time` is when the packet was sent and `now` is when the ACK arrived.
+    /// Called for a validated cumulative CE increase. A zero byte count
+    /// signals congestion while leaving flight accounting to the ACK path.
+    /// The send time identifies the recovery epoch. `now` is ACK receipt time.
     fn on_ecn_ce(&mut self, bytes: usize, sent_time: Instant, now: Instant) {
         self.on_loss(bytes, sent_time, now);
     }

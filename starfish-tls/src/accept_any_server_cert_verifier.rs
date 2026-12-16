@@ -1,8 +1,9 @@
-//! Certificate verifier that accepts any server certificate (**testing only**).
+//! Deprecated compatibility module available only with the non-default
+//! `dangerous-insecure-testing` feature.
 //!
-//! Provides `AcceptAnyServerCertVerifier`, which disables all certificate
-//! validation. This makes TLS connections vulnerable to MITM attacks and
-//! must never be used in production.
+//! `AcceptAnyServerCertVerifier` disables all certificate and signature
+//! checks. Never use it in production. For local tests, add the generated
+//! server certificate to a dedicated [`rustls::RootCertStore`].
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::default_provider;

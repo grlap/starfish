@@ -3,25 +3,29 @@
 //! Implements async TCP (bind, accept, connect, read, write) and UDP (bind, send_to,
 //! recv_from) operations using kqueue readiness events and non-blocking sockets,
 //! including ECN-aware UDP send/receive metadata used by [`crate::cooperative_io::udp_socket`].
+//! TCP connect checks its deadline before initiating the connection.
+//! Its writable event completes the wait so the caller can inspect SO_ERROR.
+//! UDP sends keep absolute deadlines live through the readiness callback.
 
-use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::pin::Pin;
+use std::os::fd::AsRawFd;
 use std::ptr;
-use std::rc::Rc;
 
-use kqueue_sys::EventFilter;
 use kqueue_sys::EventFlag;
 use kqueue_sys::FilterFlag;
 use kqueue_sys::kevent;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::cooperative_io::{io_timeout::IOTimeout, udp_socket::UdpEcnCodepoint};
+use crate::cooperative_io::io_deadlines::WaitDeadlines;
+use crate::cooperative_io::{
+    io_operation_future::{IOCallback, IOOperationFuture, Submission, SubmissionReceipt},
+    io_timeout::{IODeadline, IOTimeout},
+    udp_socket::UdpEcnCodepoint,
+};
 
-use super::io_wait_future::{IOCallbackWrapper, IOWaitFuture};
+use super::io_operation::{IOOperation, submit_and_wait};
 
 #[repr(C)]
 struct ControlMessageBuffer {
@@ -71,11 +75,16 @@ pub(crate) async fn tcp_stream_connect(
 
     let sock_addr = SockAddr::from(socket_address);
 
+    // The nonblocking connect starts before the readiness future exists.
+    // Charge the syscall and any subsequent kqueue wait to one budget.
+    let timeout = timeout
+        .map(|wait| IODeadline::capture(wait, std::time::Instant::now()).remaining_io_timeout())
+        .transpose()?;
     let result = socket.connect(&sock_addr);
 
     match result {
         Ok(_) => {
-            return Ok(unsafe { TcpStream::from_raw_fd(socket.into_raw_fd()) });
+            return Ok(TcpStream::from(socket));
         }
         Err(err) if err.raw_os_error() == Some(libc::EINPROGRESS) => {
             // Connection in progress, need to wait for completion.
@@ -92,37 +101,13 @@ pub(crate) async fn tcp_stream_connect(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    let buf = ptr::slice_from_raw_parts(ptr::null(), 0);
-
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, _: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_WRITE, k_event.filter);
-
-                Ok(0)
-            },
-        },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let _ = pinned_io_wait_future.await?;
+    IOOperationFuture::connect_completion(k_event, WaitDeadlines::resolve(&timeout)).await?;
 
     if let Some(err) = socket.take_error()? {
         return Err(err);
     }
 
-    Ok(unsafe { TcpStream::from_raw_fd(socket.into_raw_fd()) })
+    Ok(TcpStream::from(socket))
 }
 
 pub(crate) async fn tcp_stream_read(
@@ -139,34 +124,10 @@ pub(crate) async fn tcp_stream_read(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, buf: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_READ, k_event.filter);
-
-                let mut tcp_stream = unsafe { TcpStream::from_raw_fd(k_event.ident as i32) };
-
-                let result = tcp_stream.read(buf);
-                let _ = tcp_stream.into_raw_fd();
-
-                result
-            },
-        },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    submit_and_wait(k_event, WaitDeadlines::resolve(timeout), || {
+        tcp_stream.read(buf)
+    })
+    .await
 }
 
 pub(crate) async fn tcp_stream_write(
@@ -183,40 +144,16 @@ pub(crate) async fn tcp_stream_write(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, buf: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_WRITE, k_event.filter);
-
-                let mut tcp_stream = unsafe { TcpStream::from_raw_fd(k_event.ident as i32) };
-
-                let result = tcp_stream.write(buf);
-                let _ = tcp_stream.into_raw_fd();
-
-                result
-            },
-        },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    submit_and_wait(k_event, WaitDeadlines::resolve(timeout), || {
+        tcp_stream.write(buf)
+    })
+    .await
 }
 
 pub(crate) async fn tcp_listener_accept(
     tcp_listener: &mut TcpListener,
     timeout: &Option<IOTimeout>,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, SocketAddr)> {
     let k_event = kevent {
         ident: tcp_listener.as_raw_fd() as usize,
         filter: kqueue_sys::EventFilter::EVFILT_READ,
@@ -226,41 +163,13 @@ pub(crate) async fn tcp_listener_accept(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    let buf = ptr::slice_from_raw_parts(ptr::null(), 0);
-
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, _: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_READ, k_event.filter);
-
-                let tcp_listener = unsafe { TcpListener::from_raw_fd(k_event.ident as i32) };
-
-                let result = tcp_listener.accept();
-                let _ = tcp_listener.into_raw_fd();
-
-                match result {
-                    Ok((tcp_stream, _)) => Ok(tcp_stream.into_raw_fd() as usize),
-                    Err(err) => Err(err),
-                }
-            },
-        },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let tcp_stream_fd = pinned_io_wait_future.await?;
-
-    Ok(unsafe { TcpStream::from_raw_fd(tcp_stream_fd as i32) })
+    let mut accepted = None;
+    submit_and_wait(k_event, WaitDeadlines::resolve(timeout), || {
+        accepted = Some(tcp_listener.accept()?);
+        Ok(0)
+    })
+    .await?;
+    Ok(accepted.expect("accept completed without a stream"))
 }
 
 pub(crate) async fn tcp_listener_bind<A: ToSocketAddrs>(
@@ -485,50 +394,25 @@ pub(crate) async fn udp_recv_from(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    let recv_meta_cell = Rc::new(RefCell::new((SocketAddr::from(([0, 0, 0, 0], 0)), None)));
-    let recv_meta_cell_clone = recv_meta_cell.clone();
-
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, buf: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_READ, k_event.filter);
-
-                let (recv_bytes, recv_socket_addr, recv_ecn) =
-                    udp_recv_from_sync(k_event.ident as i32, buf)?;
-                *recv_meta_cell_clone.borrow_mut() = (recv_socket_addr, recv_ecn);
-
-                Ok(recv_bytes)
-            },
-        },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let recv_bytes = pinned_io_wait_future.await?;
-
-    // Return the socket address captured by the callback.
-    //
-    let (socket_addr, ecn) = *recv_meta_cell.borrow();
-    Ok((recv_bytes, socket_addr, ecn))
+    let mut received = None;
+    submit_and_wait(k_event, WaitDeadlines::resolve(timeout), || {
+        let result = udp_recv_from_sync(udp_socket.as_raw_fd(), buf)?;
+        let bytes = result.0;
+        received = Some(result);
+        Ok(bytes)
+    })
+    .await?;
+    Ok(received.expect("receive completed without a datagram"))
 }
 
 pub(crate) async fn udp_send_to(
     udp_socket: &UdpSocket,
     destination_address: SocketAddr,
     buf: &mut [u8],
-    timeout: &Option<IOTimeout>,
+    submission: Submission,
     ecn: Option<UdpEcnCodepoint>,
 ) -> io::Result<usize> {
+    let (deadlines, receipt) = submission.into_parts();
     let k_event = kevent {
         ident: udp_socket.as_raw_fd() as usize,
         filter: kqueue_sys::EventFilter::EVFILT_WRITE,
@@ -538,26 +422,14 @@ pub(crate) async fn udp_send_to(
         flags: EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
     };
 
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
-        k_event,
-        buf,
-        false,
-        timeout,
-        IOCallbackWrapper {
-            callback: move |k_event: &kevent, buf: &mut [u8]| -> io::Result<usize> {
-                assert_eq!(EventFilter::EVFILT_WRITE, k_event.filter);
-                udp_send_to_sync(k_event.ident as i32, destination_address, buf, ecn)
-            },
+    IOCallback::run(
+        deadlines,
+        || {
+            SubmissionReceipt::submit(receipt.as_ref(), || {
+                udp_send_to_sync(udp_socket.as_raw_fd(), destination_address, buf, ecn)
+            })
         },
-    );
-
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    // Pin documents that IOManager stores a pointer to this future.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+        |ready| IOOperation::udp_send(k_event, ready),
+    )
+    .await
 }

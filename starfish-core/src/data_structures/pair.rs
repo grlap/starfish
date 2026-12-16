@@ -1,24 +1,24 @@
 //! Key-value pair wrapper for sorted collections.
 //!
 //! Provides `Pair<K, V>` which implements `Ord`/`Eq` by key only, carrying `V` inline.
-//! Used as the map payload for `SortedList` and `SkipTrie`.
+//! Used as the inline-value map payload for `SortedList`, `SkipTrie`, and `SkipList<Pair<K, V>>`
+//! (all three use epoch-safe node-replacement UPDATE; see
+//! `starfish-crossbeam/tests/sorted_list_map_epoch.rs`, `skip_trie_map_epoch.rs`, and
+//! `skip_list_pair_epoch.rs` — their iterators skip a node's same-key UPDATE replacement, so
+//! iteration is duplicate-free too).
 //!
-//! NOTE: `SkipList` maps use [`MapEntry`](super::map_entry::MapEntry) (value behind an
-//! `AtomicPtr`, value-CAS) rather than `Pair` node-replacement — NOT because node-replacing a
-//! `Pair` is unsafe (single-level `SortedList` and multi-level `SkipTrie` node-replacement are
-//! both validated epoch-safe: the old node is unlinked before retire; see
-//! `starfish-crossbeam/tests/{sorted_list,skip_trie}_map_epoch.rs`; their iterators skip a node's
-//! same-key UPDATE replacement, so iteration is duplicate-free too), but because the SkipList
-//! *helping* variant could not guarantee unlink-before-retire, and value-CAS additionally makes
-//! UPDATE a single CAS and needs no `UPDATE_MARK`. See `MapEntry` for the value-CAS UPDATE design.
+//! For `SkipList`, [`MapEntry`](super::map_entry::MapEntry) provides an alternative value-CAS
+//! map backend (value behind an `AtomicPtr`, single-CAS UPDATE with no node replacement or
+//! `UPDATE_MARK`). Choose `SkipList<Pair<K, V>>` for inline value locality or
+//! `SkipList<MapEntry<K, V>>` for update-heavy workloads that avoid node replacement.
 
 use std::borrow::Borrow;
 
 /// A key-value pair that compares and orders only by key.
 ///
-/// Lets `SortedList` / `SkipTrie` act as a key-value map: the collection orders by `K`,
-/// and `V` is carried inline as payload. (For `SkipList` maps use
-/// [`MapEntry`](super::map_entry::MapEntry).)
+/// Lets `SortedList`, `SkipTrie`, and `SkipList` act as an inline-value key-value map: the
+/// collection orders by `K`, and `V` is carried inline as payload. (`SkipList` also supports
+/// [`MapEntry`](super::map_entry::MapEntry) for value-CAS updates without node replacement.)
 ///
 /// # Example
 /// ```ignore

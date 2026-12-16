@@ -8,6 +8,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep real loopback QUIC/TLS phases bounded while allowing loaded CI runners
+  # more headroom than the local-test default.
+  STARFISH_H3_TEST_PHASE_TIMEOUT_MS: 30000
 
 jobs:
   test:
@@ -32,14 +35,54 @@ jobs:
     - name: Install tools
       run: cargo install cargo-nextest
 
-    - name: Run tests
+    # This target-only lane intentionally precedes every dev/all-targets lane.
+    # It proves production crates compile without QUIC's unstable test-support
+    # feature, which later test commands may unify across the workspace graph.
+    - name: Check production feature isolation
+      run: cargo check --workspace
+
+    # The checked-in script proves both halves of the feature + compiler-cfg
+    # gate and fail-loudly verifies that the compile-fail doctest actually ran.
+    - name: Check lifecycle test-hook isolation
+      shell: bash
+      run: bash .github/scripts/check-lifecycle-isolation.sh
+
+    - name: Run tests with debug assertions
+      run: cargo nextest run
+
+    - name: Run tests in release mode
       run: cargo nextest run --release
-      
+
     - name: Run clippy
-      run: cargo clippy -- -D warnings
-      
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
     - name: Check formatting
       run: cargo fmt -- --check
+
+    - name: Run lifecycle tests with debug assertions
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --features starfish-http/lifecycle-test-support
+
+    - name: Run lifecycle clippy with debug assertions
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings
+
+    - name: Check optimized lifecycle test hooks
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo check --release --workspace --all-targets --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle tests
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --release --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle clippy
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --release --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings
 
   # Test on multiple platforms
   test-matrix:
@@ -67,8 +110,50 @@ jobs:
     - name: Install tools
       run: cargo install cargo-nextest
 
-    - name: Run tests
+    - name: Check production feature isolation
+      run: cargo check --workspace
+
+    - name: Check lifecycle test-hook isolation
+      shell: bash
+      run: bash .github/scripts/check-lifecycle-isolation.sh
+
+    - name: Run tests with debug assertions
+      run: cargo nextest run
+
+    - name: Run tests in release mode
       run: cargo nextest run --release
+
+    # Lint the cfg(windows) Job Object implementation and its test harness.
+    - name: Lint Windows test targets
+      if: runner.os == 'Windows'
+      run: cargo clippy --workspace --all-targets -- -D warnings
+
+    - name: Run lifecycle tests with debug assertions
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --features starfish-http/lifecycle-test-support
+
+    - name: Run lifecycle clippy with debug assertions
+      if: runner.os == 'Windows'
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings
+
+    - name: Check optimized lifecycle test hooks
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo check --release --workspace --all-targets --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle tests
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --release --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle clippy
+      if: runner.os == 'Windows'
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --release --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings
 
   # Test with different Rust versions
   test-rust-versions:
@@ -98,5 +183,42 @@ jobs:
     - name: Install tools
       run: cargo install cargo-nextest
 
-    - name: Run tests
+    - name: Check production feature isolation
+      run: cargo check --workspace
+
+    - name: Check lifecycle test-hook isolation
+      shell: bash
+      run: bash .github/scripts/check-lifecycle-isolation.sh
+
+    - name: Run tests with debug assertions
+      run: cargo nextest run
+
+    - name: Run tests in release mode
       run: cargo nextest run --release
+
+    - name: Run lifecycle tests with debug assertions
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --features starfish-http/lifecycle-test-support
+
+    - name: Run lifecycle clippy with debug assertions
+      if: matrix.rust == 'stable'
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings
+
+    - name: Check optimized lifecycle test hooks
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo check --release --workspace --all-targets --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle tests
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo nextest run --release --features starfish-http/lifecycle-test-support
+
+    - name: Run optimized lifecycle clippy
+      if: matrix.rust == 'stable'
+      env:
+        RUSTFLAGS: --cfg starfish_quic_unstable_test_hooks
+      run: cargo clippy --release --workspace --all-targets --features starfish-http/lifecycle-test-support -- -D warnings

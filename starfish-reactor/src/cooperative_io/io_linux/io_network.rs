@@ -5,21 +5,20 @@
 //! including ECN-aware UDP send/receive metadata used by [`crate::cooperative_io::udp_socket`].
 
 use std::io;
+use std::marker::PhantomData;
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::ptr;
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-
-use std::os::unix::io::IntoRawFd;
+use socket2::{Domain, Protocol, SockAddr};
 
 use io_uring::{opcode, types};
 
 use crate::cooperative_io::{io_timeout::IOTimeout, udp_socket::UdpEcnCodepoint};
 
-use super::io_wait_future::IOWaitFuture;
+use crate::cooperative_io::io_operation_future::{IOOperationFuture, Submission};
 
 #[repr(C)]
 struct ControlMessageBuffer {
@@ -44,75 +43,95 @@ impl ControlMessageBuffer {
     }
 }
 
-async fn create_socket(
-    domain: Domain,
-    socket_type: Type,
-    protocol: Protocol,
-) -> io::Result<Socket> {
-    //Socket::new_raw(domain, socket_type, Some(protocol))
-    //Socket::new_raw(domain, socket_type, None)
-
-    let mut io_wait_future = IOWaitFuture::new(
-        opcode::Socket::new(
-            i32::from(domain),
-            i32::from(socket_type),
-            i32::from(protocol),
-        )
-        .build(),
-        &None,
-    );
-
-    // Pin the IOWaitFuture as IOManager::PrepareIO will store the address.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let socket_fd = pinned_io_wait_future.await?;
-
-    Ok(unsafe { Socket::from_raw_fd(socket_fd as i32) })
+struct AcceptAddress {
+    storage: libc::sockaddr_storage,
+    len: libc::socklen_t,
 }
 
-pub(crate) async fn from_domain(domain: Domain) -> io::Result<TcpStream> {
-    let socket = create_socket(domain, Type::STREAM, Protocol::TCP).await?;
+impl AcceptAddress {
+    fn new() -> Self {
+        Self {
+            // SAFETY: Zero is a valid initial value for sockaddr_storage.
+            storage: unsafe { mem::zeroed() },
+            len: mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+        }
+    }
+}
 
-    let tcp_stream = unsafe { TcpStream::from_raw_fd(socket.into_raw_fd()) };
-    Ok(tcp_stream)
+/// Own the descriptor returned by a single-shot Socket or Accept,
+/// including between completion and the next poll.
+struct SocketWait<'a>(IOOperationFuture, PhantomData<&'a mut AcceptAddress>);
+
+impl<'a> SocketWait<'a> {
+    fn socket(domain: Domain, timeout: &Option<IOTimeout>) -> Self {
+        let entry = opcode::Socket::new(
+            domain.into(),
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            Protocol::TCP.into(),
+        )
+        .build();
+        Self(IOOperationFuture::new(entry, timeout), PhantomData)
+    }
+
+    fn accept(
+        listener: &'a TcpListener,
+        address: &'a mut AcceptAddress,
+        timeout: &Option<IOTimeout>,
+    ) -> Self {
+        let entry = opcode::Accept::new(
+            types::Fd(listener.as_raw_fd()),
+            ptr::addr_of_mut!(address.storage).cast(),
+            &mut address.len,
+        )
+        .flags(libc::SOCK_CLOEXEC)
+        .build();
+        Self(IOOperationFuture::new(entry, timeout), PhantomData)
+    }
+
+    async fn into_stream(mut self) -> io::Result<TcpStream> {
+        let fd = (&mut self.0).await?;
+        // SAFETY: Both constructors request a fresh TCP descriptor. Poll
+        // took the result, so Drop can no longer close it.
+        Ok(unsafe { TcpStream::from_raw_fd(fd as _) })
+    }
+}
+
+impl Drop for SocketWait<'_> {
+    fn drop(&mut self) {
+        if let Some(&Ok(fd)) = self.0.unconsumed_result() {
+            // SAFETY: The kernel completed successfully but the task was
+            // discarded before poll could transfer the descriptor.
+            drop(unsafe { OwnedFd::from_raw_fd(fd as _) });
+        }
+    }
 }
 
 pub(crate) async fn tcp_stream_connect(
     socket_address: SocketAddr,
     timeout: &Option<IOTimeout>,
 ) -> io::Result<TcpStream> {
-    let tcp_stream = from_domain(SockAddr::from(socket_address).domain()).await?;
+    let address = SockAddr::from(socket_address);
+    let socket = SocketWait::socket(address.domain(), timeout);
+    #[cfg(all(test, not(loom)))]
+    let socket_deadline = socket.0.deadlines();
+    let tcp_stream = socket.into_stream().await?;
+    // The test hook advances only this task's budget after a successful
+    // Socket CQE, so a slow socket creation cannot satisfy the regression.
+    #[cfg(all(test, not(loom)))]
+    let timeout = &tests::after_socket(&tcp_stream, socket_deadline, *timeout);
+    let address = std::pin::pin!(address);
 
-    struct TcpConnectToken {
-        sockaddr: SockAddr,
-    }
-
-    let mut token = TcpConnectToken {
-        sockaddr: SockAddr::from(socket_address),
-    };
-
-    let token_pinned: Pin<&mut TcpConnectToken> = unsafe { Pin::new_unchecked(&mut token) };
-
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::Connect::new(
             types::Fd(tcp_stream.as_raw_fd()),
-            token_pinned.sockaddr.as_ptr() as *const _,
-            token_pinned.sockaddr.len(),
+            address.as_ptr() as *const _,
+            address.len(),
         )
         .build(),
         timeout,
     );
 
-    // Pin the IOWaitFuture as IOManager::PrepareIO will store the address.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let _ = pinned_io_wait_future.await?;
+    let _ = operation.await?;
 
     Ok(tcp_stream)
 }
@@ -122,9 +141,7 @@ pub(crate) async fn tcp_stream_read(
     buf: &mut [u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::Read::new(
             types::Fd(tcp_stream.as_raw_fd()),
             buf.as_mut_ptr(),
@@ -134,12 +151,7 @@ pub(crate) async fn tcp_stream_read(
         timeout,
     );
 
-    // Pin the IOWaitFuture as IOManager::PrepareIO will store the address.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    operation.await
 }
 
 pub(crate) async fn tcp_stream_write(
@@ -147,9 +159,7 @@ pub(crate) async fn tcp_stream_write(
     buf: &[u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::Write::new(
             types::Fd(tcp_stream.as_raw_fd()),
             buf.as_ptr(),
@@ -159,12 +169,7 @@ pub(crate) async fn tcp_stream_write(
         timeout,
     );
 
-    // Pin the IOWaitFuture as IOManager::PrepareIO will store the address.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    operation.await
 }
 
 pub(crate) async fn tcp_listener_bind<A: ToSocketAddrs>(
@@ -180,26 +185,18 @@ pub(crate) async fn tcp_listener_bind<A: ToSocketAddrs>(
 pub(crate) async fn tcp_listener_accept(
     tcp_listener: &mut TcpListener,
     timeout: &Option<IOTimeout>,
-) -> io::Result<TcpStream> {
-    let mut io_wait_future = IOWaitFuture::new(
-        opcode::Accept::new(
-            types::Fd(tcp_listener.as_raw_fd()),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-        .build(),
-        timeout,
-    );
-
-    // Pin the IOWaitFuture as IOManager::PrepareIO will store the address.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let accept_socket_fd = pinned_io_wait_future.await?;
-
-    let tcp_stream = unsafe { TcpStream::from_raw_fd(accept_socket_fd as i32) };
-    Ok(tcp_stream)
+) -> io::Result<(TcpStream, SocketAddr)> {
+    // The parked task retains both output fields until the Accept CQE.
+    // The peer may have reset the connection by the time we resume.
+    let mut address = AcceptAddress::new();
+    let stream = SocketWait::accept(tcp_listener, &mut address, timeout)
+        .into_stream()
+        .await?;
+    #[cfg(all(test, not(loom)))]
+    crate::cooperative_io::tcp_listener::tests::before_peer_address(&stream);
+    let peer = sockaddr_storage_to_socket_addr(&address.storage)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid TCP peer address"))?;
+    Ok((stream, peer))
 }
 
 pub(crate) async fn udp_socket_bind<A: ToSocketAddrs>(socket_address: A) -> io::Result<UdpSocket> {
@@ -409,21 +406,14 @@ pub(crate) async fn udp_recv_from(
     //
     let mut token_pinned: Pin<&mut UdpRecvFromToken> = unsafe { Pin::new_unchecked(&mut token) };
 
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::RecvMsg::new(types::Fd(udp_socket.as_raw_fd()), &mut token_pinned.msghdr).build(),
         timeout,
     );
 
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
     // Await the completion of the I/O operation.
     //
-    let bytes_received = pinned_io_wait_future.await?;
+    let bytes_received = operation.await?;
 
     let sock_addr = sockaddr_storage_to_socket_addr(&token_pinned.addr_storage).ok_or(
         io::Error::new(io::ErrorKind::InvalidData, "Invalid socket address"),
@@ -437,7 +427,7 @@ pub(crate) async fn udp_send_to(
     udp_socket: &UdpSocket,
     destination_address: SocketAddr,
     buf: &mut [u8],
-    timeout: &Option<IOTimeout>,
+    submission: Submission,
     ecn: Option<UdpEcnCodepoint>,
 ) -> io::Result<usize> {
     struct UdpSendToToken<'a> {
@@ -488,17 +478,137 @@ pub(crate) async fn udp_send_to(
     //
     let token_pinned: Pin<&mut UdpSendToToken> = unsafe { Pin::new_unchecked(&mut token) };
 
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    IOOperationFuture::with_submission(
         opcode::SendMsg::new(types::Fd(udp_socket.as_raw_fd()), &token_pinned.msghdr).build(),
-        timeout,
-    );
+        submission,
+    )
+    .await
+}
 
-    // SAFETY: `io_wait_future` is a stack local that won't be moved before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::super::uring_io_manager::UringIOManager;
+    use super::*;
+    use crate::cooperative_io::io_deadlines::WaitDeadlines;
+    use crate::cooperative_io::io_manager::{IOManager, WaitResult, terminal_io_deadline};
+    use crate::cooperative_io::tcp_stream;
+    use crate::reactor::Reactor;
+    use crate::reactor::test_support::test_future_runtime;
+    use starfish_core::preemptive_synchronization::future_extension::FutureExtension;
+    use std::cell::Cell;
+    use std::time::Duration;
 
-    pinned_io_wait_future.await
+    thread_local! {
+        static EXPIRE_AFTER_SOCKET: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn after_socket(
+        socket: &TcpStream,
+        socket_deadline: WaitDeadlines,
+        timeout: Option<IOTimeout>,
+    ) -> Option<IOTimeout> {
+        if !EXPIRE_AFTER_SOCKET.take() {
+            return timeout;
+        }
+        assert_eq!(socket.local_addr().unwrap().port(), 0);
+        let Some(IOTimeout::Monotonic {
+            started_at,
+            duration,
+        }) = timeout
+        else {
+            panic!("Connect must inherit a running deadline");
+        };
+        assert_eq!(socket_deadline.monotonic, started_at.checked_add(duration));
+        assert_eq!(socket_deadline.absolute, None);
+        // Exhaust the inherited budget at the Socket CQE without moving
+        // its origin back past the earliest representable instant.
+        Some(IOTimeout::Monotonic {
+            started_at,
+            duration: started_at.elapsed(),
+        })
+    }
+
+    #[test]
+    fn terminal_drain_releases_undelivered_socket_and_accept_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut address = AcceptAddress::new();
+        for operation in [
+            SocketWait::socket(Domain::IPV4, &None),
+            SocketWait::accept(&listener, &mut address, &None),
+        ] {
+            // The stub runtime stands in for the task that normally owns
+            // this pinned wait. The manager must drop first on test failure.
+            let mut wait = Box::new(operation);
+            wait.0.park(test_future_runtime(Default::default()));
+            let mut manager = UringIOManager::try_new(8).unwrap();
+            manager
+                .register_io_wait(ptr::from_mut(&mut wait.0))
+                .unwrap();
+            let deadline = terminal_io_deadline();
+            while manager.wait_for_io(Some(Duration::from_secs(1))) != WaitResult::IoCompleted {
+                assert!(std::time::Instant::now() < deadline);
+            }
+            // Reap without calling completed_io or polling the task again.
+            let owners = manager.drain_terminated_io(deadline);
+            assert_eq!(owners.len(), 1);
+            let &Ok(fd) = wait.0.unconsumed_result().unwrap() else {
+                panic!("expected a successful socket completion")
+            };
+            // SAFETY: The parked SocketWait owns this live descriptor.
+            // F_GETFD only reads its descriptor flags and takes no argument.
+            let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFD) };
+            assert_ne!(flags, -1, "{}", io::Error::last_os_error());
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+            // Compare the socket identity, since another parallel test
+            // may reuse the descriptor number immediately after drop.
+            let path = format!("/proc/self/fd/{fd}");
+            let link = std::fs::read_link(&path).unwrap();
+            drop(owners);
+            drop(wait);
+            assert_ne!(std::fs::read_link(path).ok(), Some(link));
+            assert!(!manager.has_active_io());
+        }
+    }
+
+    #[test]
+    fn delivered_socket_and_accept_results_belong_to_the_streams() {
+        let mut listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let reactor = Reactor::new();
+        let task = reactor.spawn_with_result(async move {
+            let socket = SocketWait::socket(Domain::IPV4, &None)
+                .into_stream()
+                .await
+                .unwrap();
+            let (accepted, address) = tcp_listener_accept(&mut listener, &None).await.unwrap();
+            // Both waits have dropped. The streams must still own live descriptors.
+            assert_eq!(socket.local_addr().unwrap().port(), 0);
+            assert_eq!(address, peer.local_addr().unwrap());
+            assert_eq!(accepted.peer_addr().unwrap(), address);
+        });
+        reactor.run();
+        task.unwrap_result();
+    }
+
+    #[test]
+    fn successful_socket_creation_consumes_the_connect_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reactor = Reactor::new();
+        let task = reactor.spawn_with_result(async move {
+            let budget = IOTimeout::Duration(Duration::from_secs(60));
+            EXPIRE_AFTER_SOCKET.set(true);
+            let result = tcp_stream::TcpStream::connect_with_timeout(addr, &Some(budget)).await;
+            assert!(!EXPIRE_AFTER_SOCKET.take(), "Socket did not complete");
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        });
+        reactor.run();
+        task.unwrap_result();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 }

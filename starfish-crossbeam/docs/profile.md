@@ -22,7 +22,7 @@ samply record -- cargo run --release --package starfish-crossbeam --bin profile_
 ## Hash map collections
 
 ```
-Usage: profile_hashmap <n> <hashmap|skiplist-pair> <operation> [threads]
+Usage: profile_hashmap <n> <hashmap|skiplist-map-entry> <operation> [threads]
 
 Operations:
   seq-insert, seq-find-hit, seq-find-miss, seq-remove, seq-mixed,
@@ -32,8 +32,21 @@ Operations:
 ```bash
 # Examples
 samply record -- cargo run --release --package starfish-crossbeam --bin profile_hashmap -- 500000 hashmap seq-insert
-samply record -- cargo run --release --package starfish-crossbeam --bin profile_hashmap -- 500000 skiplist-pair concurrent-mixed 8
+samply record -- cargo run --release --package starfish-crossbeam --bin profile_hashmap -- 500000 skiplist-map-entry concurrent-mixed 8
 ```
+
+The old `skiplist-pair` choice selected `SkipList<MapEntry>` starting with
+`6b1efeb`. Use `skiplist-map-entry` for that backend. See the
+[archived name mapping](benchmarks.md#reading-older-results).
+
+## Matching a mixed or contention workload
+
+Both profilers use the same operation generator and even-key prepopulation
+as the first logical Criterion iteration. For these operations `n` is the
+total number of attempts, split across workers including any remainder.
+For example, use `n = 80000` with eight workers to match 10,000 attempts
+per worker. Contention uses 100 shared keys. The hash map's mixed workload
+uses `n` shared keys. Thread scheduling can change the order of operations.
 
 ## Tips
 

@@ -1,8 +1,20 @@
 //! Cross-platform async I/O reactor and cooperative task scheduler.
 //!
-//! This crate provides `Reactor` for single-threaded cooperative scheduling of futures,
-//! `Coordinator` for multi-reactor orchestration, and platform-specific async I/O
-//! backends (io_uring on Linux, kqueue on macOS, IOCP on Windows).
+//! This crate provides thread-confined `Reactor` owners for single-threaded
+//! cooperative scheduling, owned `ExternalReactor` handles backed by internal
+//! remote queues and wake handles, `Coordinator` for multi-reactor lifecycle
+//! orchestration, and platform-specific async I/O backends (io_uring on Linux,
+//! kqueue on macOS, IOCP on Windows).
+//!
+//! Futures spawned on this reactor must park through a Starfish cooperative
+//! primitive before returning `Poll::Pending`; relying only on
+//! `Context::waker()` is unsupported. A pending task that publishes no Starfish
+//! scheduling reason is cancelled rather than silently lost. Select-style
+//! combinators must repoll a surviving Starfish branch after dropping another
+//! branch so it can publish its own scheduling reason. Join-style concurrent
+//! polling of multiple pending Starfish primitives is unsupported because one
+//! runtime has one scheduler-reason slot; such a conflict is cancelled
+//! fail-closed instead of registering only the last-polled branch.
 
 #![allow(dead_code)]
 
@@ -21,7 +33,7 @@ Reactor:
 - [ ] Single thread allocator
 - [ ] Optimize spawn_external_with_result
 - [ ] Use pinning instead of ptr for IOWaitFuture ('a)
-- [ ] Relay on Reactor::local_instance() to store information about the wait.
+- [ ] Use `Reactor::with_local()` to store information about the wait.
 
 - [ ] Implement Semaphore (limits number of active future on a single Reactor)
 - [ ] Poolable Futures (registers in Reactor only once)

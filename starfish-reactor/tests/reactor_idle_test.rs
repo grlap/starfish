@@ -1,4 +1,4 @@
-//! Idle-sleep integration tests (former trackers #5/#59): the reactor must
+//! Idle-sleep integration tests: the reactor must
 //! block in the kernel instead of busy-spinning when nothing is runnable,
 //! wake promptly on cross-reactor spawns, and honor timer deadlines while
 //! asleep.
@@ -103,7 +103,7 @@ fn thread_cpu_time_ms() -> u64 {
 /// plus bookkeeping.
 #[test]
 fn reactor_sleeps_instead_of_spinning_during_timer_wait() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     _ = reactor.spawn(async {
         cooperative_sleep(Duration::from_millis(400)).await;
@@ -128,7 +128,7 @@ fn reactor_sleeps_instead_of_spinning_during_timer_wait() {
 /// blocked in the kernel (the sleep is bounded by the earliest deadline).
 #[test]
 fn timer_fires_on_time_while_reactor_sleeps() {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     _ = reactor.spawn(async {
         cooperative_sleep(Duration::from_millis(150)).await;

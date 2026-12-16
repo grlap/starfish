@@ -1,14 +1,13 @@
-//! 3-bit marked pointer for backlinks delete protocol.
+//! Prototype tagged pointer for the proposed [sorted list with backlinks].
+//! The production sorted list uses two mark bits. The proposal describes how
+//! backlink publication fits into deletion and which helping cases remain open.
+//!
+//! [sorted list with backlinks]: https://github.com/grlap/RustCoroutines/blob/main/docs/proposal/proposal-sorted-list-backlinks.md
 //!
 //! Bit layout:
 //!   Bit 0: DELETE   - Node is logically deleted
 //!   Bit 1: UPDATE   - Node is being updated (follow next to new node)
 //!   Bit 2: DEL_NEXT - Predecessor is about to unlink its successor
-//!
-//! Delete Protocol Order:
-//! 1. Set DEL_NEXT on pred.next (blocks inserts between pred and curr)
-//! 2. Set DELETE on curr.next (logical deletion)
-//! 3. CAS pred.next to curr.next (physical unlink)
 
 const DELETE_MARK: usize = 0b001;
 const UPDATE_MARK: usize = 0b010;

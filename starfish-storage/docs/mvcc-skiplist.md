@@ -1,689 +1,598 @@
 # MVCC via Flatten Skip List
 
-Design for multi-version concurrency control using a single skip list with composite keys.
+**Status:** IN PROGRESS
+**Crate:** starfish-storage
+**Key files:** `starfish-storage/src/mvcc.rs`, `starfish-storage/tests/version_index/contract.rs`, `starfish-core/src/data_structures/pair.rs`, `starfish-core/src/data_structures/sorted/skip_list.rs`
+
+One MVCC implementation can use an ordered index shared by tasks on one
+reactor or by threads across reactors. A second choice determines who
+coordinates transactions. The [ordered version interface](../src/mvcc.rs)
+and the concurrent skip list exist today. The engine, the
+[cooperative skip list](../../starfish-core/docs/cooperative-collections.md)
+and both production storage adapters are planned.
+The [bounded V2 model](VERIFICATION.md#3-running-the-v2-model) exercises
+the visibility and cleanup rules using an in-memory ordered index.
+
+## One MVCC engine
+
+Consider a shard that moves from a shared index to a reactor-local index.
+The reader still has to find the latest visible commit for a key, even
+when the transactions committed out of start order. Put that algorithm
+in `starfish-storage` once. Specialize it over two types at compile time.
+
+| Component | Responsibility |
+| --- | --- |
+| `MvccEngine<I, C>` | Apply private writes, select visible versions, interpret tombstones, decide conflicts and determine which versions are eligible for compaction. |
+| `MvccIndex<I>` | Translate user keys to composite bounds and group ordered versions for both point reads and scans. |
+| `I: VersionIndex<K, V>` | Store immutable versions, return protected entries in order and remove an exact version from lookup. The collection owns unlinking and reclamation. |
+| Transaction coordinator `C` | Allocate transaction IDs, register snapshots, resolve commit status and serialize validation, decisions, publication and reclamation of history where they conflict. |
+
+The engine owns the rules. The coordinator must keep their inputs valid
+through the decision. For example, checking for a conflicting write and
+later publishing without excluding an intervening writer would break
+snapshot isolation. Local tasks can interleave at an I/O wait too.
+
+| Deployment | Version index `I` | Transaction coordination `C` |
+| --- | --- | --- |
+| One independent shard | Cooperative | Local to the owner reactor |
+| Shards sharing transaction history | Cooperative on each owner | Shared commit order, status and snapshot registration |
+| One index accessed from multiple threads | Concurrent | Shared across participating threads |
+
+Every index contributing to a snapshot must use the same transaction
+identity and commit order for that snapshot. In the hybrid case the
+owner performs the lookup. Only owned data or messages cross threads.
+Sharing the coordinator does not make local entries transferable.
+The [threading model](#threading-model-shared-everything-vs-thread-per-core)
+describes placement. The cross-shard commit protocol remains open.
 
 ## Approach: Flatten (Composite Key)
 
-Embed the version (transaction ID) directly into the skip list key. All versions of all
-keys live in one skip list, ordered by `(key ASC, version DESC)`.
+Each transaction has a unique ID assigned at begin. Store at most one
+version per user key and transaction. Sorting by `(key, !txn_id)` groups
+versions by key, with the highest transaction ID first. The ID identifies
+the writer. The commit log (CLOG) determines visibility.
 
+```text
+(key=5, txn_id=100) → Some(val_c)
+(key=5, txn_id=50)  → Some(val_b)
+(key=5, txn_id=10)  → Some(val_a)
+(key=7, txn_id=80)  → Some(val_d)
+(key=9, txn_id=90)  → None            ← tombstone
+(key=9, txn_id=30)  → Some(val_e)
 ```
-SkipList<MvccKey<K>, Option<V>>
-
-(key=5, !txn=100) → Some(val_c)     ← newest version of key 5
-(key=5, !txn=50)  → Some(val_b)
-(key=5, !txn=10)  → Some(val_a)     ← oldest version of key 5
-(key=7, !txn=80)  → Some(val_d)
-(key=9, !txn=90)  → None            ← tombstone (key 9 deleted at txn 90)
-(key=9, !txn=30)  → Some(val_e)     ← previous value before delete
-```
-
-Version is stored as bitwise NOT (`!txn_id`) so that **newest sorts first** within
-each key using standard ascending `Ord`.
 
 ### Why flatten over nested?
 
-| | Nested `SkipList<K, Chain<V>>` | Flatten `SkipList<(K, !ver), V>` |
+| | Nested `SkipList<K, Chain<V>>` | Flatten `SkipList<(K, !txn_id), V>` |
 |---|---|---|
-| Get latest | O(log n) + chain head | O(log k) single seek |
-| Get at version | O(log n) + chain walk | O(log k) single seek |
-| Compaction | Cannot remove outer key (zombie) | True physical deletion |
+| Find a key | O(log n) to the chain head | O(log k) to the first version |
+| Select a committed value | Check the chain for visibility | Check the key's versions for visibility |
+| Compaction | Unlink obsolete versions from a chain | Remove individual composite keys |
 | Implementation | Two data structures | Single skip list |
 | Memory per version | Pointer overhead per chain node | Key bytes duplicated |
 
-For point-lookup-dominant workloads with short-lived transactions, flatten wins on
-simplicity, GC cleanliness, and implementation cost.
+Here `n` counts user keys and `k` counts all indexed versions. The flat
+layout lets compaction remove an individual version by composite key.
 
 ## Core Types
 
 ### MvccKey
 
-```rust
-/// Composite key for MVCC skip list.
-/// Sorts by (key ASC, version DESC) — newest version first within each key.
-#[derive(Clone, Debug)]
-pub struct MvccKey<K> {
-    pub key: K,
-    /// Stored as !txn_id (bitwise NOT) so descending version = ascending sort.
-    version: u64,
-}
-
-impl<K> MvccKey<K> {
-    pub fn new(key: K, txn_id: u64) -> Self {
-        Self { key, version: !txn_id }
-    }
-
-    pub fn txn_id(&self) -> u64 {
-        !self.version
-    }
-
-    /// Construct a search key for "latest version of key".
-    /// !u64::MAX = 0, sorts before all real versions.
-    pub fn latest(key: K) -> Self {
-        Self { key, version: 0 }  // !u64::MAX = 0
-    }
-
-    /// Construct a search key for "version at or before txn_id".
-    pub fn at_version(key: K, txn_id: u64) -> Self {
-        Self { key, version: !txn_id }
-    }
-}
-
-impl<K: Ord> Ord for MvccKey<K> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
-            .then(self.version.cmp(&other.version))
-    }
-}
-
-impl<K: PartialEq> PartialEq for MvccKey<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.version == other.version
-    }
-}
-impl<K: Eq> Eq for MvccKey<K> {}
-
-impl<K: PartialOrd + PartialEq> PartialOrd for MvccKey<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.key.partial_cmp(&other.key)?
-            .then(self.version.cmp(&other.version)))
-    }
-}
-```
+The [storage module](../src/mvcc.rs) defines `MvccKey<K>`. It stores the
+user key and the complemented transaction ID, in that field order.
+`MvccKey::new(key, txn_id)` encodes the ID and `txn_id()` decodes it.
+`first(key)` and `last(key)` name the two inclusive endpoints of a group.
+They can match real versions written by `u64::MAX` and zero.
 
 ### MvccValue
 
+`MvccValue<V>` is `Option<V>`. A stored `None` represents a logical delete.
+`MvccEntry<K, V>` is a [`Pair`](../../starfish-core/src/data_structures/pair.rs)
+of the composite key and the payload. Equality and ordering ignore the
+payload, so checking an entry's value requires a separate comparison.
+
+### VersionIndex
+
+[`VersionIndex<K, V>`](../src/mvcc.rs) is the public storage interface.
+The proposed engine wraps a concrete implementation `I` and takes a
+transaction coordinator `C`.
+
 ```rust
-/// Wrapper for values in the MVCC skip list.
-/// `None` represents a tombstone (logical delete).
-pub type MvccValue<V> = Option<V>;
-```
+struct MvccIndex<I>(I);
 
-### Snapshot
-
-PostgreSQL-style snapshot. Transactions don't commit in order, so a single
-watermark is insufficient — there can be "holes" where a higher txn_id has
-committed while a lower one is still active.
-
-```rust
-/// Point-in-time snapshot for MVCC visibility checks.
-/// Captured at transaction begin (repeatable read) or per-statement (read committed).
-pub struct Snapshot {
-    /// Oldest active txn_id at snapshot creation.
-    /// All txn_ids < xmin are guaranteed committed → always visible.
-    pub xmin: u64,
-    /// First unassigned txn_id at snapshot creation.
-    /// All txn_ids >= xmax are invisible (started after snapshot).
-    pub xmax: u64,
-    /// Highest committed txn_id at snapshot creation.
-    /// Fast path: if txn_id <= max_committed and txn_id < xmin, skip active check.
-    /// Also useful for seek optimization — start point reads at max_committed
-    /// instead of xmax when active set is small.
-    pub max_committed: u64,
-    /// Txn_ids in [xmin, xmax) that were still active (uncommitted) at snapshot time.
-    /// Sorted for binary search.
-    pub active: Vec<u64>,
-}
-
-impl Snapshot {
-    /// Is the given transaction's writes visible to this snapshot?
-    pub fn is_visible(&self, txn_id: u64) -> bool {
-        if txn_id < self.xmin { return true; }    // committed before snapshot
-        if txn_id >= self.xmax { return false; }   // started after snapshot
-        // In the gap [xmin, xmax): visible iff NOT in the active set
-        self.active.binary_search(&txn_id).is_err()
-    }
+struct MvccEngine<I, C> {
+    index: MvccIndex<I>,
+    coordinator: C,
 }
 ```
 
-Commit status is tracked in a **commit log** (CLOG), not on skip list entries.
-A single write to the CLOG makes an entire transaction's entries visible
-atomically — no per-entry skip list updates needed.
+- `insert` stores one version. The engine tracks its pending status separately.
+  If the composite key is present, insertion returns false and leaves
+  the entry intact. Once removed, the key is available for insertion
+  again. The [transaction retry rules](#retrying-a-transaction-id) still
+  forbid re-executing a transaction. A logical update inserts a new
+  value and a logical delete inserts a tombstone.
+- `delete` removes one exact composite key for abort cleanup or compaction.
+  It returns true if this call made that version absent from fresh lookups,
+  false if it was already absent. Other versions of the user key remain.
+  In the concurrent list the level-zero mark takes effect before physical
+  unlinking. An inserter still building the tower may finish that work.
+  A cursor or result handle may still hold the old entry, even after
+  another insertion under the same key.
+- `range` accepts owned included, excluded or unbounded endpoints. A reversed
+  range is empty. Equal endpoints select one possible version only if both
+  are included. Results are strictly ordered by composite key. A version
+  present throughout the scan must be returned if in range. Overlapping
+  changes may or may not appear. The engine must ensure that every version
+  required by the registered snapshot remains discoverable during the
+  scan. Newer or pending entries may also appear.
+  The engine filters them using the same [visibility rule](#point-reads-and-visibility).
 
-**Read-your-own-writes**: the transaction's own `txn_id` is in `[xmin, xmax)`
-and NOT in `active` (since the transaction knows its own writes are valid),
-so `is_visible(own_txn_id)` returns `true` naturally.
+Keep key ordering stable while the adapter or a cursor can compare or
+return the key, including after logical removal. A cursor can still
+compare a prefetched entry against its upper bound. Keep both endpoints
+stable for the entire scan.
 
-### MvccEntry (full skip list entry type)
+For a point read of key 42, include both `MvccKey::first(42)` and
+`MvccKey::last(42)`. These span the entire group because the stored
+version runs from zero to `u64::MAX`. For user keys in `[42, 50)`, start
+at the first version of 42 and exclude the first version of 50. Resume
+after a resolved key by excluding its last possible composite key.
+The shared `MvccIndex` uses `K: Ord + Clone` for this interface. A point
+read from `&K` needs two owned endpoints. A scan also needs owned keys
+to preserve its upper bound and resume from a borrowed entry. The
+underlying trait can still accept owned bounds with just `K: Ord`.
 
-```rust
-/// The type stored in the skip list.
-/// SortedCollection<MvccEntry<K, V>> where MvccEntry: Ord
-pub struct MvccEntry<K, V> {
-    pub key: MvccKey<K>,
-    pub value: MvccValue<V>,
-}
-```
+An `EntryRef` protects its entry independently of the iterator. Retain
+the winner before dropping the cursor. The concurrent adapter can return
+the existing guarded pair from `SortedCollection::range`. Map each owned
+endpoint with `bound.map(|key| Pair::new(key, None))`. This preserves its
+inclusion and moves the key. For `delete(&key)`, this adapter needs
+`K: Clone` to build a temporary search pair from the borrowed composite
+key. The cooperative adapter can return a local handle. Neither path
+needs to clone `V` for a protected read.
 
-Alternatively, if the skip list stores `(K, V)` tuples, the entry is
-`(MvccKey<K>, Option<V>)`.
+The trait imposes no common `Guard`, `Send` or `Sync` bound. The existing
+[`SortedCollection`](../../starfish-core/src/data_structures/internal/sorted_collection.rs)
+uses `SortedCollectionInternal::Guard`, whose policy requires `Send + Sync`.
+Keep those bounds on the concurrent implementation. The local adapter
+can use its own protection and link representation. Neither collection
+depends on storage types.
+
+### Snapshot and commit order
+
+The [V2 model](VERIFICATION.md) needs an unambiguous reference result.
+Give each committed transaction a unique position in commit order.
+A snapshot records an **exclusive** cutoff at the end of a fully published
+prefix. A transaction that commits later cannot acquire a position below
+an existing cutoff. A transaction that began earlier can still be pending
+or aborted.
+
+In this model the CLOG maps each transaction ID to pending, aborted or
+committed at a position. Snapshot registration must protect the versions
+and metadata required by the reader before compaction can discard them.
+The physical representation of commit order and how to capture and
+register the snapshot atomically remain open.
+
+The commit decision fixes the position. Record the transaction ID and
+position together so WAL recovery and live readers use the same order.
+Under the strict policy, a decision becomes durable only when its record
+and all earlier decisions and writes form a recoverable prefix. A record
+for position 9 can reach storage while 8 is missing. Recovery stops at
+7 in that case, and a retry cannot infer success from record 9 alone.
+Publish only a contiguous prefix of complete decisions. If position 9
+is ready before position 8, readers must wait for the gap to close before
+they can see 9. They can still open snapshots of the earlier prefix.
+The reference model assigns positions only to committed transactions.
+
+Create the pending status before installing the first entry. Keep the
+status and any commit position available as long as any version, cursor
+or retained handle can still require that lookup. This includes entries
+that have already been unlinked. For example, a scan can cache a pending
+entry, then its writer can abort and cleanup can unlink it. The scan must
+still resolve the status as aborted and continue to the older version.
+An entry guard protects the allocation. Storage must separately retain
+the CLOG information. A missing status is a protocol error.
 
 ## Query Patterns
 
-### Get latest committed version
+### Point reads and visibility
 
-```rust
-fn get_latest(&self, key: &K) -> Option<&V> {
-    // lower_bound finds first entry >= search key.
-    // MvccKey::latest(key) has version=0 (!u64::MAX),
-    // which sorts before all real versions of this key.
-    let search = MvccKey::latest(key.clone());
-    let entry = self.skip_list.lower_bound(&search)?;
+Both point reads and scans use the same rule for one user key. Start at
+`MvccKey::first(key)` and examine the matching group. Keep the winning
+entry protected as the cursor advances.
 
-    // Verify we landed on the right key (not the next key)
-    if entry.key.key != *key {
-        return None;
-    }
+For a sharded index, `CLOG` here is the serving participant's view of
+the common transaction decision. Each shard must be able to serve the
+same registered cutoff before answering. [V2](VERIFICATION.md#3-running-the-v2-model)
+uses one key per shard, so it looks up status by key and transaction ID.
 
-    // Skip tombstones
-    entry.value.as_ref()
-}
+```text
+committed_entry(group, snapshot):
+    winner = absent
+    for entry in group:
+        status = CLOG[entry.key.txn_id()]
+        if status is pending or aborted: continue
+        if status.position >= snapshot.cutoff: continue
+        if winner is absent or status.position > winner.position:
+            winner = (status.position, protected handle to entry)
+    return winner
 ```
 
-### Get version at snapshot (snapshot read)
+A latest committed read uses a fresh registered snapshot. A repeatable
+read reuses its transaction's snapshot. Both report the key as absent
+if no version wins or the **winning** version is a tombstone. An invisible
+tombstone never hides an older committed value. Keep the handle for the
+duration of any borrow, including across I/O, or copy the value.
 
-```rust
-fn get_at_snapshot(&self, key: &K, snapshot: &Snapshot) -> Option<&V> {
-    // Start search at xmax (first invisible txn). All versions >= xmax are
-    // invisible, so lower_bound at (key, !xmax) skips past them.
-    let search = MvccKey::at_version(key.clone(), snapshot.xmax);
-    let mut cursor = self.skip_list.lower_bound(&search)?;
-
-    // Walk forward through versions of this key, find newest visible
-    loop {
-        if cursor.key.key != *key {
-            return None;  // past this key entirely
-        }
-        if snapshot.is_visible(cursor.key.txn_id()) {
-            return cursor.value.as_ref();  // newest visible (tombstone = None)
-        }
-        cursor = self.skip_list.next(&cursor)?;  // try older version
-    }
-}
-```
-
-Note: unlike the simple `txn_id <= snapshot` check, `Snapshot::is_visible` must
-handle holes (committed txns above active ones). The search starts at `xmax`
-to skip definitely-invisible entries, then walks forward checking visibility
-for each version in `[xmin, xmax)`.
-
-### Complexity
-
-```
-k = n * m  (total entries = keys * avg versions per key)
-
-Get latest:      O(log k) = O(log n + log m)
-Get at version:  O(log k) = O(log n + log m)
-Insert version:  O(log k)
-Delete (tomb.):  O(log k)
-Range scan:      O(log k + output)  (must skip old versions during scan)
-```
-
-The `log m` overhead is negligible in practice. With 1M keys x 1000 versions:
-`log2(1B) ≈ 30` vs `log2(1M) ≈ 20`. Ten extra comparisons.
+For example, suppose transaction 30 published a value at position 7 and
+transaction 80 has installed a pending tombstone for the same key. Both
+a point read and a scan at cutoff 8 see the value. If transaction 80
+commits at position 8, the old snapshot still sees the value and a fresh
+snapshot at cutoff 9 sees no row. If it aborts, the value stays visible.
 
 ### Range scan (snapshot read)
 
-Scan all visible keys in `[start, end)` at a given snapshot. The challenge: the
-flatten layout interleaves all versions of all keys, so the iterator must:
+Scan user keys in `[start, end)`. Group adjacent versions by user key and
+apply `committed_entry` to each group. Emit at most one protected value per
+key. Preserve the first entry of the next group when looking ahead. For
+transactional reads, merge the [private writes](#write-operations) in key
+order before filtering tombstones. This also includes newly inserted keys
+that have no committed version.
 
-1. Skip versions newer than the snapshot (invisible)
-2. Yield only the newest visible version per key
-3. Suppress keys whose newest visible version is a tombstone
-4. Skip remaining old versions of each key before advancing
+The concurrent index can provide the stream of protected entries via
+`SortedCollectionRange`. The proposed cooperative index follows the same
+visibility rules. Neither index can infer commit order from start IDs
+alone. Stopping at the first visible entry would require a proof that the
+index and conflict rules put the winning version first.
 
-```
-Scan [A, D) at snapshot = 75:
+### Cost of the reference lookup
 
-(A, !100) → Some(v3)   ← skip (txn 100 > 75, invisible)
-(A, !50)  → Some(v2)   ← YIELD (newest visible for A)
-(A, !10)  → Some(v1)   ← skip (older version of A)
-(B, !80)  → None       ← skip (txn 80 > 75, invisible)
-(B, !30)  → Some(v4)   ← YIELD (newest visible for B)
-(C, !90)  → Some(v5)   ← skip (txn 90 > 75, invisible)
-(C, !40)  → None       ← skip (tombstone — C deleted at snapshot 75)
-(C, !10)  → Some(v6)   ← skip (tombstone hides this)
-(D, ...)  → ...         ← stop (out of range)
+With `k` indexed versions and `r` versions inspected, an expected
+O(log k) seek is followed by O(r) traversal and `r` status checks. That
+includes invisible versions and tombstones, even for an empty result.
+Merging a transaction's writes also visits its private keys in the range.
 
-Result: [(A, v2), (B, v4)]
-```
+### Cursor protection and suspension
 
-#### MvccIter
+A concurrent [range iterator](../../starfish-core/src/data_structures/internal/sorted_collection.rs)
+keeps a read guard for traversal. Each yielded item acquires protection
+before the traversal guard can be released. Dropping the iterator therefore
+leaves previously returned items usable within their lifetimes.
 
-Wraps the skip list's `SortedCollectionRange` iterator. The inner iterator is a
-level-0 walk; MvccIter adds snapshot filtering on top.
+`MvccIndex` uses the same batching rule for both adapters. Limit each
+batch by **versions examined** so even a single key with many versions
+does not keep one traversal guard indefinitely. Before `.await` or at a
+batch boundary, save the progress below and drop the iterator. Open a new
+`VersionIndex::range` with the original upper bound, registered snapshot
+and private write view still in force.
 
-```rust
-pub struct MvccIter<'a, K, V, G: Guard> {
-    /// Level-0 range iterator over Pair<MvccKey<K>, Option<V>>
-    inner: SortedCollectionRange<'a, Pair<MvccKey<K>, Option<V>>, SkipList<...>, ...>,
-    /// Point-in-time snapshot for visibility checks.
-    snapshot: Snapshot,
-    /// Key already yielded or tombstoned — skip remaining versions of this key.
-    /// Set after finding the newest visible version for a key.
-    skip_key: Option<K>,
-}
+- After resolving key `k`, start at `Excluded(MvccKey::last(k))`. This
+  skips the entire group even when the winning entry was a tombstone.
+- Within a group, save the protected winner so far and its commit position.
+  Clone the last **processed** composite key while it is protected. Resume
+  at `Excluded(last_processed)` even if cleanup has since removed it.
+  A prefetched entry does not count as processed.
 
-impl<'a, K: Ord + Eq + Clone, V, G: Guard> Iterator for MvccIter<'a, K, V, G> {
-    type Item = (&'a K, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let entry = self.inner.next()?;
-            let pair: &Pair<MvccKey<K>, Option<V>> = entry.get();
-            let mvcc_key = &pair.key;
-            let user_key = &mvcc_key.key;
-
-            // 1. Skip remaining versions of already-processed key
-            if self.skip_key.as_ref() == Some(user_key) {
-                continue;
-            }
-
-            // 2. Skip invisible versions
-            if !self.snapshot.is_visible(mvcc_key.txn_id()) {
-                continue;
-            }
-
-            // 3. Newest visible version for this key — mark as processed
-            self.skip_key = Some(user_key.clone());
-
-            // 4. Tombstone check
-            match &pair.value {
-                Some(v) => return Some((user_key, v)),
-                None => continue,  // key deleted at this snapshot
-            }
-        }
-    }
-}
-```
-
-#### Skip strategy: linear vs tower resume
-
-| Strategy | Available now? | Cost per key | Notes |
-|---|---|---|---|
-| **Linear skip** | Yes | O(m) | Walk `next()` until key changes. Simple. |
-| **Tower resume** | No | O(log m) | Go up current node's tower until `fwd.key != current_key`, follow. Requires iterator to hold `SkipNodePosition` instead of bare `*mut Node`. |
-| **Fresh seek** | Possible | O(log k) | New `range()` per key. Wasteful — re-seeks from head. |
-
-**Current iterator state**: `SortedCollectionIter` / `SortedCollectionRange` hold a
-single `current_node: Option<*mut Node>` (level-0 pointer). No tower state.
-
-**`SkipNodePosition`** holds full 32-level predecessor arrays and is used internally
-by `find_from_internal()` and batch insert — but is not exposed through iterators.
-
-**Plan**: Start with linear skip. If profiling shows version-skip overhead in scans
-with high version counts, add a `seek(&T)` method to the iterator backed by
-`find_from_internal()`, upgrading iterator state to hold `SkipNodePosition`.
-
-#### Open design questions — range queries
-
-1. ~~**Peek vs consume**: `SortedCollectionRange` has no `peek()`.~~
-   **Resolved: skip_key field.** Neither peek nor Peekable needed. MvccIter stores
-   `skip_key: Option<K>` — the key already yielded or tombstoned. The main loop
-   checks `skip_key` before processing each entry, skipping remaining versions
-   implicitly. Requires `K: Clone` (one clone per distinct key yielded). The
-   `skip_past_key()` method is eliminated — version skipping is folded into
-   the main `next()` loop.
-
-2. ~~**Read-your-own-writes**~~
-   **Resolved: Snapshot + CLOG.** Writes are inserted into the skip list at write
-   time with the transaction's `txn_id`. Visibility is controlled by `Snapshot`
-   (xmin/xmax/active), not by a per-entry commit flag. The transaction's own
-   `txn_id` is excluded from `snapshot.active`, so `is_visible(own_txn_id)` returns
-   `true` — own writes are visible naturally. No merge iterator needed. Commit is
-   a single CLOG write (atomic). Abort removes the transaction's entries from the
-   skip list. Using the skip list's `update` to stamp a committed flag was
-   considered but rejected: O(writes) CAS updates, non-atomic visibility window.
-
-3. ~~**Predicate pushdown**~~
-   **Resolved: standard iterator composition.** MvccIter yields `(&K, &V)`
-   references — no materialization cost. Callers use `.filter()`:
-   `mvcc_iter.filter(|(k, v)| v.amount > 100)`. No special pushdown API
-   needed for in-memory skip list. Revisit when adding LSM/page-backed
-   storage where value fetch has real I/O cost.
-
-4. ~~**Reverse iteration**~~
-   **Deferred.** Skip list is singly-linked at level 0. Reverse scan requires
-   backlinks or a separate reverse-order index. Not practical with current
-   data structure. Revisit if workloads require it.
-
-#### Epoch pinning strategy: repin per element
-
-A long-running range scan should not hold back GC for its entire lifetime.
-Instead, the iterator repins the epoch after each yielded element, allowing
-the global epoch to advance and compaction to reclaim memory.
-
-crossbeam-epoch provides `Guard::repin()`. The `Guard` trait in starfish-core
-needs the same:
-
-```rust
-// Addition to Guard trait (starfish-core/src/guard/mod.rs)
-pub trait Guard: Sized + Default + Send + Sync {
-    type ReadGuard: Sized;
-    fn pin() -> Self::ReadGuard;
-    // ...existing methods...
-
-    /// Advance the thread's local epoch to the current global epoch.
-    /// The thread remains pinned — there is no gap in protection.
-    /// This allows older epochs to be reclaimed by GC.
-    fn repin(guard: &mut Self::ReadGuard);
-}
-
-// EpochGuard impl (wraps crossbeam):
-impl Guard for EpochGuard {
-    fn repin(guard: &mut CrossbeamGuard) {
-        guard.repin();  // crossbeam native
-    }
-}
-
-// DeferredGuard impl (testing):
-impl Guard for DeferredGuard {
-    fn repin(_guard: &mut ()) {}  // no-op
-}
-
-// Future SingleThreadGuard (thread-per-core):
-impl Guard for SingleThreadGuard {
-    fn repin(_guard: &mut ()) {}  // no-op, single-threaded
-}
-```
-
-**Why this is safe**: `repin()` atomically sets the thread's local epoch to the
-current global epoch — the thread is never unpinned. There is no gap in
-protection. Pointers loaded before repin remain valid. What changes is that
-the GC can now reclaim objects deferred in older epochs (because this thread
-is no longer holding back those epochs). Objects deferred in epoch E are only
-freed when all threads have advanced past E, so the current node pointer
-(loaded in a recent epoch) cannot be freed by a single repin.
-
-**MvccIter with repin**:
-
-```rust
-fn next(&mut self) -> Option<Self::Item> {
-    loop {
-        let entry = self.inner.next()?;
-        // ...skip_key check, snapshot filter...
-        self.skip_key = Some(user_key.clone());
-        match &pair.value {
-            Some(v) => {
-                // Repin after yielding — allow GC progress
-                G::repin(&mut self.inner.guard);
-                return Some((user_key, v));
-            }
-            None => continue,
-        }
-    }
-}
-```
-
-The iterator holds the epoch for exactly one element at a time. Between
-`next()` calls by the consumer, the epoch is re-pinned and GC can progress.
-
-#### Non-issue: iterator invalidation under compaction
-
-Not a concern, even with repin. The epoch guarantee ensures that unlinked
-nodes retain valid level-0 forward pointers until reclaimed. Any compacted
-entries the iterator encounters are old versions that the snapshot filter
-skips anyway (`txn_id < min_active_snapshot ≤ iterator's snapshot`).
+The concurrent list also offers `repin_with`, which re-seeks inclusively
+from the next pending entry. The shared engine only needs `range`. Never
+follow a saved node pointer after dropping a cursor. A retained result
+can still pin its epoch domain. For a long wait, an owned copy of the
+candidate can release that pin when the application supports copying.
+Keep the snapshot registered until the scan has finished using the copy.
+Releasing a pin changes memory protection alone. The copied candidate
+can still affect which row the scan emits.
 
 ## Write Operations
 
-### Insert (new version)
+A transaction keeps an ordered private write set keyed by user key. A
+put or update stores the new value, and a delete stores a tombstone.
+Each operation replaces the previous private write for that key. A point
+read consults this set first. A scan uses a stable view of the set for
+that statement. A private write overrides any committed result for the
+same key, including when the write is a tombstone.
 
-```rust
-fn put(&self, txn_id: u64, key: K, value: V) {
-    let mvcc_key = MvccKey::new(key, txn_id);
-    self.skip_list.insert((mvcc_key, Some(value)));
-}
-```
+| Operations on one key | Writer reads | Pending entry installed during preparation |
+| --- | --- | --- |
+| Put A, put B | B | One value B |
+| Put A, delete | Absent | One tombstone |
+| Delete, put B | B | One value B |
 
-Standard skip list insert. Each transaction creates new nodes — no mutation of
-existing entries. Readers of older snapshots see older versions undisturbed.
-
-### Delete (tombstone)
-
-```rust
-fn delete(&self, txn_id: u64, key: K) {
-    let mvcc_key = MvccKey::new(key, txn_id);
-    self.skip_list.insert((mvcc_key, None));  // tombstone
-}
-```
-
-A tombstone is a real skip list entry with `value = None`. When a snapshot reader
-encounters a tombstone as the newest visible version, the key does not exist in
-that snapshot.
-
-### Update
-
-```rust
-fn update(&self, txn_id: u64, key: K, value: V) {
-    // In flatten MVCC, update = insert new version.
-    // Old version remains for older snapshots.
-    self.put(txn_id, key, value);
-}
-```
-
-No need for the atomic UPDATE_MARK here — each version is a separate node.
-The old version is never mutated or removed (until compaction).
+Other transactions see only their own writes and versions visible at
+their snapshot. Before the commit decision, prepare at most one entry
+per `(key, txn_id)`.
+An unexpected duplicate is an error. Never silently ignore an insertion
+failure or publish a partial write set. Earlier transactions' versions
+remain available until compaction.
 
 ## Compaction (Garbage Collection)
 
 ### When to compact
 
-Compaction removes versions that are no longer visible to any active snapshot.
+Compaction and reclamation answer different questions.
 
-```
-min_active_snapshot = min(all active transaction snapshot LSNs)
-```
+1. **Can the index forget this version?** Keep every version required by a
+   registered snapshot, including a suspended scan, and the state needed
+   by future readers. Keep a tombstone while removing it could expose an
+   older value. Preserve the evidence needed for conflict checks, including
+   deletes. Snapshot registration must be coordinated with compaction.
+2. **Can the allocation be freed?** After unlinking, the collection waits
+   for any outstanding protection of that storage to end. A reader may
+   still be using a detached entry.
 
-Any version with `txn_id < min_active_snapshot` AND a newer committed version
-exists for the same key can be physically deleted.
+An active scan can have an older value cached in its cursor or saved as
+the best candidate so far. Unlinking that value does not clear the cache.
+Keep the winning tombstone discoverable until older values it hides are
+gone from all sources **and** no scan can still surface such a value.
+This includes suspended scans. For example, a higher start ID can put
+an older commit ahead of its tombstone in traversal order. A scan that
+cached that commit before cleanup must still return absence, just like
+a fresh point lookup at the same snapshot.
 
-### Algorithm
+V2 models a conservative rule that both adapters can use. Keep a winning
+tombstone at position `p` while any registered cutoff exceeds `p` or an
+older entry could resurface in the index. A cutoff equal to or below
+`p` already excludes the delete. Keep conflict evidence separately so a
+writer at such a cutoff still conflicts after the tombstone is gone.
+Retain detached CLOG records until the registry is empty. Serialize these
+decisions with registration.
+All cursors and candidates that can still affect visibility must be covered
+by a registration, including owned copies. Continuous reader overlap can
+delay cleanup indefinitely. More selective rules need separate verification.
 
-```rust
-fn compact(&self, min_active_snapshot: u64) {
-    let mut iter = self.skip_list.iter();
-    let mut prev_key: Option<K> = None;
-    let mut seen_live_version = false;
+For example, suppose a reader sees commits through position 60. Key 5
+has committed versions at positions 10, 50 and 100, with no other readers
+or history requirements. The snapshot needs 50 and fresh readers need
+100. Only 10 is eligible for removal. The existence of a newer version
+alone cannot justify removing 50.
 
-    while let Some(entry) = iter.next() {
-        let txn_id = entry.key.txn_id();
-        let same_key = prev_key.as_ref() == Some(&entry.key.key);
-
-        if same_key && seen_live_version && txn_id < min_active_snapshot {
-            // This version is:
-            //   - not the newest for this key (seen_live_version = true)
-            //   - older than all active snapshots
-            // Safe to remove.
-            self.skip_list.remove(&entry.key);
-        }
-
-        if !same_key {
-            prev_key = Some(entry.key.key.clone());
-            seen_live_version = false;
-        }
-
-        if txn_id >= min_active_snapshot || !seen_live_version {
-            // This version might still be needed
-            seen_live_version = true;
-        }
-    }
-}
-```
-
-### Tombstone cleanup
-
-A tombstone `(key, !txn, None)` can be removed when:
-1. `txn < min_active_snapshot` (no reader can see it)
-2. No older versions of the same key exist (nothing to hide)
-
-After removing all older versions, the tombstone itself becomes eligible.
-
-### What gets deleted
-
-```
-Before compaction (min_active_snapshot = 60):
-
-(5, !100) → Some(val_c)     ← keep (newest, above threshold)
-(5, !50)  → Some(val_b)     ← DELETE (older, superseded, below threshold)
-(5, !10)  → Some(val_a)     ← DELETE (older, superseded, below threshold)
-(7, !80)  → Some(val_d)     ← keep (only version)
-
-After compaction:
-
-(5, !100) → Some(val_c)
-(7, !80)  → Some(val_d)
-```
-
-True physical deletion. No zombie keys. The skip list shrinks.
+These positions describe commit order. The exact compaction predicate for
+transaction IDs, in-flight transactions and snapshots remains subject to
+[the ST-4 verification requirement](VERIFICATION.md).
 
 ## Integration with starfish-storage
 
 ### Where MVCC sits in the stack
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
-│                   Transaction Layer                         │
-│  begin(isolation) → txn_id (monotonic u64)                  │
-│  commit / abort                                             │
-│  tracks active snapshots for GC                             │
+│                      Transaction layer                      │
+│  Private write set, begin, commit and abort                 │
 ├─────────────────────────────────────────────────────────────┤
-│                     MVCC Index                              │
-│  SkipList<MvccKey<K>, Option<V>>                            │
-│  ┌─────────────────────────────────────────────────────┐    │
-│  │  (key, !txn_id) → value                             │    │
-│  │  lower_bound for point reads                        │    │
-│  │  iter + skip for range scans                        │    │
-│  │  compaction thread removes old versions             │    │
-│  └─────────────────────────────────────────────────────┘    │
+│                      MvccEngine<I, C>                       │
+│  Visibility, conflicts and compaction eligibility           │
+│  C coordinates snapshots, decisions and publication         │
 ├─────────────────────────────────────────────────────────────┤
-│                     Buffer Pool / Pages                     │
-│  For large values: skip list stores (key, !txn) → PageId    │
-│  Actual record data lives in slotted pages                  │
+│                        MvccIndex<I>                         │
+│  Composite bounds and grouping by user key                  │
 ├─────────────────────────────────────────────────────────────┤
-│                         WAL                                 │
-│  All writes logged before visible                           │
-│  Recovery replays WAL to rebuild skip list                  │
+│               I implements VersionIndex<K, V>               │
+│  Ordered ranges, unique insert and exact delete             │
+│  Pair<MvccKey<K>, Option<V>> in either skip list            │
+├─────────────────────────────────────────────────────────────┤
+│                    Buffer pool and pages                    │
+│  Large values can be referenced by page ID                  │
+├─────────────────────────────────────────────────────────────┤
+│                             WAL                             │
+│  Records writes and ordered decisions for recovery          │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Transaction lifecycle
 
-```rust
-// 1. Begin — allocate monotonic txn_id, register snapshot
-let txn_id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
-let snapshot = self.min_committed_txn(); // or specific isolation logic
-active_snapshots.insert(txn_id, snapshot);
+1. Allocate a transaction ID. Register a snapshot for the transaction
+   under snapshot isolation, or for each statement under read committed.
+2. Read through the private write set and the snapshot. Coalesce writes
+   by user key. A read-only transaction can finish here after its last
+   read. Release its snapshot without preparing versions or assigning a
+   commit position. For writers, V2 ends private reads when preparation starts.
+3. Freeze the write set. While the CLOG status is pending, log and install
+   each final write. If installation fails, abort before any commit decision.
+   An early conflict check can save work but cannot authorize a commit.
+4. At the commit decision, apply **first-committer-wins** under snapshot
+   isolation. Reject a writer if another transaction committed a value
+   or tombstone for any key in its write set **at or after** the writer's
+   exclusive snapshot cutoff. Serialize validation through publication
+   for competing writers so they cannot both pass and then commit. On a
+   conflict, abort and keep the installed entries invisible until cleanup
+   can safely remove them.
+5. Record the commit decision with its position, meet the [WAL policy](DESIGN.md)
+   and publish in position order once all entries are available. A crash
+   after the decision is durable but before publication must recover the
+   transaction at that same position. Rebuild the committed prefix before
+   admitting readers. The WAL protocol must ensure each recoverable
+   decision has all its data and preceding decisions.
+6. Release the snapshot when no reader needs it. Coordinate compaction
+   with registration and release, including scans suspended on I/O.
 
-// 2. Reads — use snapshot as version bound
-let val = mvcc_index.get_at_version(&key, snapshot);
+Under snapshot isolation, suppose A starts at cutoff 8. An unrelated write
+commits at position 8, then B starts at cutoff 9. Both write key 42. If A commits
+first at position 9, B must abort because 9 is outside B's snapshot.
+The same rule applies if A deleted key 42.
 
-// 3. Writes — buffer in write set, apply on commit
-write_set.push((key, value));
+For **read committed**, the reference model allows two unconditional
+writes to the same key to commit. The later commit position wins once
+both are published. Such a write can overwrite a change made since an
+earlier statement read the key. An update that depends on that read
+must validate the expected version through commit and reject or retry
+the operation on conflict. The mechanism remains open.
 
-// 4. Commit
-//    a. WAL: write all entries
-//    b. Apply: insert into skip list with txn_id
-//    c. Remove from active_snapshots
-for (key, value) in write_set {
-    wal.append(WalEntry::Insert { txn_id, key, value });
-    mvcc_index.put(txn_id, key, value);
-}
-active_snapshots.remove(&txn_id);
+This describes the visibility requirements. The commit protocol still
+needs verification. Serializable isolation would also need to address
+read dependencies and predicates beyond same-key write conflicts.
 
-// 5. Background: compaction thread
-let min_snapshot = active_snapshots.values().min();
-mvcc_index.compact(min_snapshot);
-```
+### Cancellation during commit
 
-### Isolation levels
+Before the first installation or WAL submission, the transaction
+coordinator takes responsibility for the frozen write set and the
+transaction's outcome. Dropping the caller's future cancels its wait.
+The coordinator keeps the work alive independently and routes local
+index operations to the owning reactor.
 
-| Level | Snapshot behavior |
-|---|---|
-| Read Uncommitted | No snapshot — see uncommitted writes (read latest) |
-| Read Committed | Snapshot refreshed on each read |
-| Repeatable Read | Snapshot fixed at transaction begin |
-| Serializable | Snapshot fixed + write conflict detection at commit |
+- **Before a decision**, cancellation can win the race to abort. Prevent
+  further preparation, settle outstanding attempts and make the abort
+  visible to cleanup and flush. Reconcile every possible installation
+  using the write set and transaction ID. An insert can unwind after
+  linking a version, so the list of successful returns is insufficient.
+  Remove only that transaction's aborted versions when safe. In V2 a lost
+  installation reply leads to settlement, abort and reconciliation. The
+  coordinator never dispatches the same installation twice, even if an
+  attempt settled without linking.
+- **While the decision is uncertain**, resolve the authoritative outcome
+  before choosing cleanup or publication. An accepted WAL write can
+  complete after cancellation. Keep its buffers and operation state alive
+  through terminal completion. A participant cannot unilaterally abort a
+  prepared transaction on loss of contact.
+- **After an irrevocable commit**, the coordinator completes publication
+  at the assigned position even if the original caller has gone away.
+  Recovery takes over after a crash. A recorded decision alone cannot
+  authorize a success reply. Wait for the required durability and publication.
 
-All levels use the same `get_at_version` / `lower_bound` mechanism.
-Only the snapshot LSN management differs.
+Abort and commit must be mutually exclusive. The owner releases validation
+and snapshot resources when their obligations end on either path. The
+mechanism for retaining and recovering this state is a model obligation.
 
-### Write conflict detection (Serializable)
+Cleanup can lose the result of `delete` before or after the logical mark.
+Once further installations are ruled out, record a single intent per
+eligible, present version before calling `delete`. Look up the exact
+user key and writer ID again after an interruption.
 
-At commit time, check if any key in the write set was modified by another
-committed transaction since our snapshot:
+- If the entry is present, keep its intent. Retry with that intent only
+  after confirming the version is still eligible. A newly registered
+  snapshot can protect a tombstone between attempts.
+- If the entry is absent, consume its intent and count the removal in
+  one step. Absence without an intent can mean an install never linked.
 
-```rust
-fn check_conflicts(&self, txn: &Transaction) -> Result<()> {
-    for key in &txn.write_set {
-        let latest = self.mvcc_index.get_latest(key);
-        if let Some(entry) = latest {
-            if entry.txn_id() > txn.snapshot && entry.txn_id() != txn.id {
-                return Err(SerializationError::WriteConflict);
-            }
-        }
-    }
-    Ok(())
-}
-```
+Both abort cleanup and compaction follow this rule. The model serializes
+cleanup transitions.
+
+### Retrying a transaction ID
+
+The coordinator issues unique transaction IDs. A retry under the same ID
+joins ongoing resolution or returns the terminal abort or commit, including
+the original commit position. The same durability and publication requirements
+apply to the original caller and to retries. A retry never starts a second
+execution. Reject unknown IDs and requests that reuse an ID for different work.
+
+In the V1 specification, bind the ID to the original request when the
+coordinator accepts it. Compare the full ordered request, including its
+transaction options, conditions, operation kinds, keys and values. A put
+and a delete can have the same composite key. `MvccEntry` equality ignores
+the payload and cannot establish request identity. Check the binding
+before joining a retry or returning an outcome. A mismatch must leave
+the original request and outcome unchanged.
+
+The [planned V1 WAL recovery model](VERIFICATION.md#2-verification-artifacts)
+will check a **retry floor** for each transaction ID space. The current V2
+visibility model leaves retry expiry out of scope. IDs below the floor
+are expired, even if a row still carries the ID. The floor advances
+monotonically, independently of the snapshot cutoff. Serialize advancement
+with admitting retries and keep it behind unresolved transactions and
+active retries. The retention period is a policy choice.
+
+Reserve IDs durably before exposing them, for example by reserving a
+range at once. After a restart, skip unused IDs in the reserved range.
+An ID issued before its first WAL write must never identify new work.
+Before recycling the WAL, persist the allocator high-water mark, the
+floor and enough information to resolve every unexpired ID, including
+aborts and commits whose last version was compacted away. For each accepted
+request retain its binding alongside its outcome, independently of any
+rows or log segments about to be removed. The encoding remains open. Persist an
+advance of the floor before discarding the corresponding outcomes.
+Restore this state before accepting requests after a restart. Expiry
+does not release CLOG status still needed by a version or reader.
+
+V1 must specify how to resolve outstanding IDs after a crash, including
+one with no prepare record or a persisted decision beyond a permanent
+gap. Fence off the incomplete suffix before resuming publication. Reject
+re-execution and withhold success while the outcome is uncertain. A
+participant cannot infer an abort from a missing local record if a common
+decision could already exist elsewhere.
 
 ## LSM Tree Integration
 
 For large datasets backed by LSM trees, the flatten model maps naturally:
 
-- **MemTable**: `SkipList<MvccKey<K>, Option<V>>` — same composite key
-- **SSTable**: entries sorted by `(key, !version)` — same ordering on disk
-- **Compaction**: SSTable merge drops versions below `min_active_snapshot`
-- **Bloom filter**: keyed on `K` only (not version), so point lookups check
-  bloom on the user key and then binary search for the right version
+- **MemTable** uses the same composite key as the version index.
+- **SSTable** entries sort by `(key, !txn_id)` on disk.
+- **Compaction** preserves versions required by readers across all levels.
+- **Bloom filters** use the user key `K`. A point lookup can skip tables
+  that definitely lack the key. Merge matching groups across active and
+  frozen MemTables and candidate SSTables before selecting a visible version.
 
 ```
 Write path:
-  put(txn_id, key, val) → MemTable insert → WAL
+  Private writes → log and install final entries → publish commit
 
 Flush:
-  MemTable → SSTable (sorted by MvccKey, preserving version order)
+  Frozen MemTable → staged file → installed SSTable after resolution
 
 Compaction:
-  Merge SSTables, drop old versions below min_active_snapshot
-  Drop tombstones when no older versions remain
+  Merge SSTables and remove only versions proven obsolete
+  Keep tombstones needed to hide older entries in any level
 ```
 
-FIFO compaction for streams still works — stream entries are append-only with
-monotonically increasing keys, so version ordering = insertion ordering.
+### Flush and recovery
+
+A flush can stage a frozen MemTable containing pending writes. Keep the
+MemTable readable and retain its recovery log until the new table is
+installed. For each writer represented in that buffer, wait for abort or
+for its commit to be both durable and published. Omit aborted entries.
+Install the resulting SSTable atomically with the metadata needed to
+recover each transaction's commit position. Unresolved entries must never
+enter an installed SSTable. A long-running writer can delay installation.
+Only retire WAL records once all their effects are recoverable, including
+any writes by the same transaction in other buffers.
+
+After a crash, ignore uninstalled files. Recover the installed tables
+and replay the remaining committed WAL records idempotently by composite
+key. Restore CLOG status for every readable entry before opening the index.
+If a pending value or tombstone was staged but never durably committed,
+both point reads and scans must still return the previous committed value.
 
 ## Threading Model: Shared-Everything vs Thread-Per-Core
 
-The MVCC skip list must work under two deployment modes, driven by
-`starfish-reactor`'s architecture.
+Two index implementations support the [three deployments](#one-mvcc-engine).
+The cooperative index can use either local or shared coordination.
 
 ### Mode A: Shared-Everything (lock-free)
 
-Classic multi-threaded model. All threads access all data concurrently.
+Several reactor threads access the same index. The lock-free property
+applies to the skip list. The transaction protocol still needs coordination.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│                    Shared MVCC Index                          │
-│         SkipList<MvccKey<K>, Option<V>>                       │
+│                    Shared MVCC index                         │
+│  SkipList<Pair<MvccKey<K>, Option<V>>, DomainGuard>          │
 │         (lock-free, CAS-based, epoch GC)                     │
 │                                                              │
 │   Thread 0 ──┐                                               │
-│   Thread 1 ──┼──► concurrent insert / lower_bound / compact  │
+│   Thread 1 ──┼──► concurrent insert / range / exact delete   │
 │   Thread 2 ──┤                                               │
 │   Thread N ──┘                                               │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- Uses `SkipListBacklinks` with `EpochGuard` (existing starfish-core)
-- CAS on every insert, atomic pointer reads on every lookup
-- Epoch-based reclamation for safe node deallocation
-- Good for: few cores, high cross-key locality, simple deployment
+The current `concurrent::SkipList` uses atomic links and CAS. For storage
+on coordinator-managed reactors, the proposed shared version index is
+`SkipList<Pair<MvccKey<K>, Option<V>>, DomainGuard>` with
+`starfish_epoch::DomainGuard`.
 
-### Mode B: Thread-Per-Core (shared-nothing, sharded)
+Each version is immutable, so `Pair` can store the value inline. Use
+`SortedCollection` consistently for insertion, removal and range scans.
+The range returns a protected pair. On [resumption](#cursor-protection-and-suspension),
+map the saved bounds to search pairs with `None` as the unused value.
+`Pair` compares only its key.
+The [general-purpose map example](../README.md#skiplist-index) uses
+`MapEntry` for replaceable values. Its `get_ref` and `repin_key` helpers
+are specific to that representation.
 
-Each reactor core owns a partition of the keyspace. No concurrent access to
-the same skip list instance — single-threaded hot path, cross-shard via
-message passing.
+### Mode B: Thread-Per-Core (one index per shard)
+
+One reactor owns each shard's index. Its local tasks can hold overlapping
+reads and writes across I/O waits, but only one task edits links at a time.
+Requests from other reactors arrive as messages. The diagram assumes the
+proposed cooperative implementation.
 
 ```
 ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────┐
@@ -704,24 +613,11 @@ message passing.
                     cross-shard transactions
 ```
 
-**Why this matters for MVCC:**
-
-1. **No CAS overhead**: Each skip list is single-owner. Insert is a plain
-   pointer write, not a CAS loop. No epoch pinning needed for reads.
-   This can be 2-5x faster than the lock-free path on the hot path.
-
-2. **No epoch GC complexity**: Single-threaded access means nodes can be
-   freed immediately (or batched by the owning core). No global epoch
-   coordination.
-
-3. **Per-core WAL**: Each core appends to its own WAL segment. No contention
-   on the WAL writer. Flush/sync can be batched per-core.
-
-4. **Per-core compaction**: Each core compacts its own shard's skip list.
-   No cross-core coordination except for global `min_active_snapshot`.
-
-5. **Per-core buffer pool**: Page cache is core-local. No false sharing
-   or cache-line bouncing.
+The owner can update links without CAS. Other tasks on the same reactor
+may still hold an older entry, so reclamation must respect their handles.
+Compaction runs on the owner and respects all snapshots that can read
+the shard. The diagram shows per-core WAL segments as one option. The
+[WAL layout and group commit policy](DESIGN.md) remain open.
 
 ### Sharding strategy
 
@@ -745,97 +641,47 @@ fn shard_for_key_range<K: Ord>(key: &K, boundaries: &[K]) -> usize {
 
 ### Cross-shard transactions
 
-When a transaction touches keys on multiple cores:
+Local transactions can edit their index on the owning core. A transaction
+spanning multiple shards also needs a common decision. A candidate is
+two-phase commit over reactor messages. Each participant validates its
+writes and prepares the pending versions. A reader must never observe
+only part of the transaction, even if the decision reaches the shards at
+different times. A cutoff can include a decision only once every affected
+shard can serve it. A lagging participant must catch up or delay the read
+before returning a result at that cutoff. Recovery and coordination with
+publication remain open.
 
-```
-Core 0 (coordinator)            Core 2 (participant)
-  │                               │
-  │  ── Prepare(txn, writes) ──►  │
-  │                               │  validate + lock keys
-  │  ◄── PrepareOk ────────────   │
-  │                               │
-  │  ── Commit(txn_id) ────────►  │
-  │                               │  apply to local skip list
-  │  ◄── CommitOk ─────────────   │
-```
-
-1. **Single-shard transactions** (common case): execute entirely on the
-   owning core. No coordination. No message passing. Fast path.
-
-2. **Cross-shard transactions**: 2PC via reactor message passing.
-   Coordinator core drives prepare/commit across participant cores.
-   Each participant validates and applies locally.
-
-3. **Snapshot reads**: `min_active_snapshot` is a single atomic u64
-   readable from any core (or propagated periodically via messages).
+Snapshot registration must cover every shard a reader may visit before
+compaction advances there. A shared `min_active_snapshot` could summarize
+registered readers. Its correctness depends on the protocol for registering
+a reader and observing that summary. An atomic load alone cannot establish
+that a concurrent registration was included.
 
 ### Skip list variant for thread-per-core
 
-The lock-free `SkipListBacklinks<T, EpochGuard>` works in thread-per-core
-mode — it's just paying for atomics it doesn't need. Two options:
+The [three collection models](../../starfish-core/docs/cooperative-collections.md)
+separate exclusive mutation, sharing on one reactor and access from
+multiple threads. The proposed `cooperative::SkipList` targets Mode B.
+Readers can keep entries across a suspension while another task writes.
+A sequential index borrowed through `&mut self` requires conflicting
+borrows to end before writing.
 
-**Option A: Reuse lock-free skip list as-is.**
-Simpler. CAS on an uncontended cache line is ~5-10ns overhead. The atomics
-cost is measurable but small relative to the work per operation. This avoids
-maintaining two skip list implementations.
+A shard can use the existing concurrent list today. Changing its guard
+cannot remove the atomic instructions in the list. A no-op guard that
+frees a node on unlink would invalidate a local reader's retained reference.
 
-**Option B: Add a `SingleThreadGuard` (no-op guard).**
-Parameterize the skip list over a guard that skips epoch pinning and uses
-plain pointer writes instead of CAS:
-
-```rust
-/// No-op guard for single-threaded (thread-per-core) use.
-/// Pointers are plain writes. No epoch, no CAS.
-pub struct SingleThreadGuard;
-
-impl Guard for SingleThreadGuard {
-    type GuardedRef<'a, T> = &'a T;
-    type ReadGuard = ();
-
-    fn pin() -> () { }  // no-op
-
-    unsafe fn defer_destroy<N>(&self, node: *mut N, dealloc: unsafe fn(*mut N)) {
-        // Immediate deallocation — no other thread can hold a reference.
-        unsafe { dealloc(node); }
-    }
-}
-```
-
-The skip list's `SortedCollection` trait is already generic over `Guard`.
-A `SingleThreadGuard` would turn every CAS into a plain store and every
-epoch pin into a no-op — zero overhead. Compaction frees memory immediately
-rather than deferring to epoch advancement.
-
-**Recommendation: Start with Option A** (reuse existing lock-free skip list).
-Profile. If atomic overhead shows up in flame graphs on the per-core hot path,
-add `SingleThreadGuard` as Option B. The trait-generic design makes this a
-non-breaking addition.
+For MVCC, each final write adds a version or tombstone. Compaction asks
+the collection to remove an old entry only when visibility rules permit
+removal. A local result handle would keep the detached version readable
+until the last reader releases it, even across I/O. The guard has no say
+in which version a transaction may see.
 
 ### Hybrid: per-core indexes + shared metadata
 
-```
-┌─────────────────────────────────────────────────────┐
-│              Shared (atomic / lock-free)            │
-│  ┌──────────────────────────────────────────────┐   │
-│  │  TxnIdAllocator: AtomicU64                   │   │
-│  │  MinActiveSnapshot: AtomicU64                │   │
-│  │  CommittedTxnWatermark: AtomicU64            │   │
-│  └──────────────────────────────────────────────┘   │
-├─────────────────────────────────────────────────────┤
-│            Per-Core (single-threaded)               │
-│  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐    │
-│  │  Core 0     │ │  Core 1     │ │  Core N     │    │
-│  │  MVCC Index │ │  MVCC Index │ │  MVCC Index │    │
-│  │  WAL seg.   │ │  WAL seg.   │ │  WAL seg.   │    │
-│  │  Buf. Pool  │ │  Buf. Pool  │ │  Buf. Pool  │    │
-│  │  Active txns│ │  Active txns│ │  Active txns│    │
-│  └─────────────┘ └─────────────┘ └─────────────┘    │
-└─────────────────────────────────────────────────────┘
-```
-
-Only a few atomic u64s are truly shared. Everything else is core-local.
-This gives ScyllaDB/Redpanda-level scalability while keeping the MVCC
-model simple.
+One option is to share the transaction ID allocator, commit log and
+snapshot registry while keeping index links local to each reactor.
+The representation of this shared metadata, including any summary of
+active snapshots, must satisfy [ST-3 and ST-4](VERIFICATION.md).
 
 ## Memory Considerations
 
@@ -850,11 +696,10 @@ Each version duplicates the key bytes. Mitigation strategies:
 
 ### Skip list overhead
 
-Each node in the skip list has a pointer tower (avg 2 pointers at p=0.5).
-With k = n*m entries, total pointer overhead = k * 2 * 8 bytes.
-
-For 1M keys x 10 versions = 10M entries: ~160MB in pointers alone.
-Compaction keeps this bounded by removing old versions.
+With a promotion probability of 0.5 and eight-byte links, the average tower
+uses about 16 bytes for links. Ten million indexed versions would use
+about 160 MB for links alone. Long-lived snapshots can limit how much
+compaction can remove.
 
 ## References
 
@@ -865,30 +710,21 @@ Compaction keeps this bounded by removing old versions.
 
 ## Issues
 
-Review findings against `starfish-core/src/data_structures/sorted/skip_list.rs`:
-
-1. **`lower_bound` is used throughout this doc, but the current public API does not expose it.**
-   - `SortedCollection` currently exposes `find`, `range`, and `iter`.
-   - MVCC examples using `self.skip_list.lower_bound(...)` will not compile as written.
-
-2. **Make the concrete MVCC representation explicit for `starfish-core` integration.**
-   - Planned concrete shape: `SkipList<Pair<MvccKey<K>, Option<V>>, G>`.
-   - This preserves the flatten ordering by composite key because `Pair` orders by its key field (`MvccKey<K>`).
-   - If using a custom entry struct instead of `Pair`, it must implement `Eq/Ord/Borrow` keyed on `MvccKey<K>`.
-
-3. **Backlinks references are stale.**
-   - This doc mentions `SkipListBacklinks`, but current implementation explicitly uses predecessor recovery from higher levels and avoids backlinks.
-
-4. **Compaction lifecycle snippet has a type mismatch.**
-   - `compact` is defined with `min_active_snapshot: u64`.
-   - The call site uses `active_snapshots.values().min()` which is an `Option`.
-   - The empty-active-set behavior needs to be defined (for example, map `None` to `u64::MAX`).
-
-5. **Serializable conflict snippet is inconsistent with `get_latest` return type.**
-   - `get_latest` is shown as `Option<&V>`.
-   - Conflict detection later expects `entry.txn_id()`, which requires metadata beyond `&V`.
-   - Either return an MVCC entry wrapper from `get_latest` or add a separate metadata lookup.
-
+1. **Range coverage.** [VersionIndex](#versionindex) specifies how to
+   translate group bounds. Verify both adapters preserve endpoints and
+   required versions across concurrent writes and cursor resumption.
+2. **Key ownership.** Assess borrowed bounds for point reads and exact
+   deletion in [Mode A](#mode-a-shared-everything-lock-free). Supporting
+   non-`Clone` keys in the engine would also require a way to preserve
+   resume positions across cursor drops.
+3. **Version order and commit order can differ.** Verify any shortcut
+   against the reference lookup, including transactions that commit out
+   of start order.
+4. **Compaction and snapshot registration.** Define how the compactor
+   observes a consistent set of snapshots, including readers suspended
+   on I/O, and how it handles an empty set.
+5. **Conflict detection.** Define how competing writers validate and
+   publish without a race, including deletes and cross-shard decisions.
 6. **Implementation caveat in current `skip_list.rs`: map `len()` can drift if APIs are mixed.**
    - For `SkipList<Pair<K, V>, G>`, `MapCollection::len` relies on `size`.
    - `size` is adjusted by map insert/remove paths, not by generic `SortedCollection` insert/delete paths.

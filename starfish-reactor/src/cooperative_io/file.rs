@@ -12,14 +12,10 @@
 //! the contract its own way: io_uring passes offset `-1` (kernel file
 //! position), macOS uses plain cursor syscalls, and Windows tracks an
 //! explicit `FilePosition` stamped into each `OVERLAPPED`, because overlapped
-//! handles ignore the kernel file pointer (the per-backend `io_file` module
-//! docs carry the details; `FilePosition` is zero-sized where the kernel
-//! already provides the cursor).
-//!
-//! Caveat: the EOF clause is fully honored on Linux and Windows
-//! (`test_read_at_eof_returns_zero`), but the macOS backend has an open
-//! continuation-loop defect (`bugs.md` #48) that can mis-handle a read at
-//! EOF — the regression test excludes macOS until #48 is fixed.
+//! handles ignore the kernel file pointer. The macOS backend caches the file
+//! type and checks the deadline before starting a regular file syscall.
+//! A syscall already in progress runs to completion. The EOF regression
+//! covers empty files and the read following the last byte on every backend.
 
 use std::fs::OpenOptions;
 use std::future::Future;

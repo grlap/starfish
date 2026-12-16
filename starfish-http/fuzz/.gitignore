@@ -1,4 +1,5 @@
 artifacts
-corpus
+corpus/*
+!corpus/content_decode
 coverage
 target

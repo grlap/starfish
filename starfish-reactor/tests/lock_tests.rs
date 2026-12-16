@@ -1,9 +1,16 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::task::Poll;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rstest::rstest;
 use starfish_core::preemptive_synchronization::countdown_event::CountdownEvent;
+use starfish_core::preemptive_synchronization::future_extension::FutureExtension;
+use starfish_reactor::cooperative_synchronization::delayed_future::cooperative_sleep;
 use starfish_reactor::cooperative_synchronization::lock::CooperativeFairLock;
 use starfish_reactor::cooperative_synchronization::lock::CooperativeReactorAwareLock;
 use starfish_reactor::cooperative_synchronization::lock::CooperativeUnfairLock;
@@ -19,6 +26,22 @@ trait TestLock: Clone + Send + Sync + 'static {
     fn new_lock(value: usize) -> Self;
     fn try_acquire_value(&self) -> Option<usize>;
     fn acquire_and_increment(&self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+fn cross_thread_race_iterations() -> usize {
+    match std::env::var("STARFISH_LOCK_RACE_ITERATIONS") {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|iterations| *iterations > 0)
+            .unwrap_or_else(|| {
+                panic!("STARFISH_LOCK_RACE_ITERATIONS must be a positive integer, got {value:?}")
+            }),
+        // Keep ordinary debug suites a quick concurrency smoke test. The
+        // repository's release race gate explicitly sets this to 64.
+        Err(std::env::VarError::NotPresent) => 8,
+        Err(error) => panic!("STARFISH_LOCK_RACE_ITERATIONS is invalid: {error}"),
+    }
 }
 
 impl TestLock for CooperativeFairLock<usize> {
@@ -120,6 +143,290 @@ fn test_try_acquire_succeeds_after_release() {
     assert!(guard.is_some());
 }
 
+#[test]
+fn fair_lock_deadline_cancellation_does_not_strand_ownership() {
+    let reactor = Reactor::new();
+    let lock = CooperativeFairLock::new(0usize);
+    let task_lock = lock.clone();
+    let task = reactor.spawn_with_result(async move {
+        let guard = task_lock.acquire().await;
+        let waiting_lock = task_lock.clone();
+        let timed_waiter = Reactor::with_local(|reactor| {
+            reactor.spawn_with_result(async move {
+                waiting_lock
+                    .acquire_before(Instant::now() + Duration::from_millis(5))
+                    .await
+                    .is_none()
+            })
+        });
+
+        cooperative_sleep(Duration::from_millis(25)).await;
+        drop(guard);
+        assert!(timed_waiter.await);
+
+        let mut next = task_lock
+            .acquire_before(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("a cancelled waiter must not strand lock ownership");
+        *next = 1;
+    });
+
+    reactor.run();
+    task.unwrap_result();
+    assert_eq!(*lock.try_acquire().unwrap(), 1);
+}
+
+#[test]
+fn dropping_fair_lock_deadline_waiter_does_not_strand_ownership() {
+    let reactor = Reactor::new();
+    let lock = CooperativeFairLock::new(0usize);
+    let task_lock = lock.clone();
+    let task = reactor.spawn_with_result(async move {
+        let guard = task_lock.acquire().await;
+        let mut abandoned =
+            Box::pin(task_lock.acquire_before(Instant::now() + Duration::from_secs(1)));
+        std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("the held lock must force the waiter to queue"),
+        })
+        .await;
+        cooperative_yield().await;
+        drop(abandoned);
+        drop(guard);
+
+        let mut next = task_lock
+            .acquire_before(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("dropping a queued waiter must not strand lock ownership");
+        *next = 1;
+    });
+
+    reactor.run();
+    task.unwrap_result();
+    assert_eq!(*lock.try_acquire().unwrap(), 1);
+}
+
+#[test]
+fn dropping_plain_fair_lock_waiter_does_not_strand_ownership() {
+    let reactor = Reactor::new();
+    let lock = CooperativeFairLock::new(0usize);
+    let task_lock = lock.clone();
+    let task = reactor.spawn_with_result(async move {
+        let guard = task_lock.acquire().await;
+        let mut abandoned = Box::pin(task_lock.acquire());
+        std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => panic!("the held lock must force the waiter to queue"),
+        })
+        .await;
+        cooperative_yield().await;
+        drop(abandoned);
+        drop(guard);
+
+        let mut next = task_lock
+            .acquire_before(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("dropping a plain queued waiter must not strand ownership");
+        *next = 1;
+    });
+
+    reactor.run();
+    task.unwrap_result();
+    assert_eq!(*lock.try_acquire().unwrap(), 1);
+}
+
+#[test]
+fn dropping_deadline_waiter_races_cross_thread_release_without_spinning() {
+    for _ in 0..cross_thread_race_iterations() {
+        let reactor = Reactor::new();
+        let lock = CooperativeFairLock::new(0usize);
+        let owner_lock = lock.clone();
+        let (held_tx, held_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let guard = owner_lock
+                .try_acquire()
+                .expect("the owner thread must acquire the fresh lock");
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+
+        let task_lock = lock.clone();
+        let task = reactor.spawn_with_result(async move {
+            let mut abandoned =
+                Box::pin(task_lock.acquire_before(Instant::now() + Duration::from_secs(1)));
+            std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(_) => panic!("the externally held lock must force queueing"),
+            })
+            .await;
+            cooperative_yield().await;
+
+            release_tx.send(()).unwrap();
+            drop(abandoned);
+        });
+
+        reactor.run();
+        task.unwrap_result();
+        owner.join().unwrap();
+        let mut next = lock
+            .try_acquire()
+            .expect("the release/drop race must transfer or release ownership");
+        *next += 1;
+        assert_eq!(*next, 1);
+    }
+}
+
+#[test]
+fn dropping_plain_waiter_races_cross_thread_release_without_stranding() {
+    for _ in 0..cross_thread_race_iterations() {
+        let reactor = Reactor::new();
+        let lock = CooperativeFairLock::new(0usize);
+        let owner_lock = lock.clone();
+        let (held_tx, held_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let guard = owner_lock
+                .try_acquire()
+                .expect("the owner thread must acquire the fresh lock");
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+
+        let task_lock = lock.clone();
+        let task = reactor.spawn_with_result(async move {
+            let mut abandoned = Box::pin(task_lock.acquire());
+            std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(_) => panic!("the externally held lock must force queueing"),
+            })
+            .await;
+            cooperative_yield().await;
+
+            release_tx.send(()).unwrap();
+            drop(abandoned);
+        });
+
+        reactor.run();
+        task.unwrap_result();
+        owner.join().unwrap();
+        let mut next = lock
+            .try_acquire()
+            .expect("the plain release/drop race must not strand ownership");
+        *next += 1;
+        assert_eq!(*next, 1);
+    }
+}
+
+macro_rules! nonfair_drop_cancellation_tests {
+    ($drop_test:ident, $race_test:ident, $lock_type:ident) => {
+        #[test]
+        fn $drop_test() {
+            let reactor = Reactor::new();
+            let lock = $lock_type::new(0usize);
+            let task_lock = lock.clone();
+            let task = reactor.spawn_with_result(async move {
+                let guard = task_lock.acquire().await;
+                let mut abandoned = Box::pin(task_lock.acquire());
+                std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+                    Poll::Pending => Poll::Ready(()),
+                    Poll::Ready(_) => panic!("the held lock must force the waiter to queue"),
+                })
+                .await;
+                cooperative_yield().await;
+                drop(abandoned);
+                drop(guard);
+
+                let mut next = task_lock
+                    .try_acquire()
+                    .expect("dropping a queued waiter must release non-fair ownership");
+                *next = 1;
+            });
+
+            reactor.run();
+            task.unwrap_result();
+            assert_eq!(*lock.try_acquire().unwrap(), 1);
+        }
+
+        #[test]
+        fn $race_test() {
+            for _ in 0..cross_thread_race_iterations() {
+                let reactor = Reactor::new();
+                let lock = $lock_type::new(0usize);
+                let owner_lock = lock.clone();
+                let (held_tx, held_rx) = mpsc::sync_channel(0);
+                let (release_tx, release_rx) = mpsc::channel();
+                let (released_tx, released_rx) = mpsc::channel();
+                let owner = thread::spawn(move || {
+                    let guard = owner_lock
+                        .try_acquire()
+                        .expect("the owner thread must acquire the fresh lock");
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    drop(guard);
+                    released_tx.send(()).unwrap();
+                });
+                held_rx.recv().unwrap();
+
+                let task_lock = lock.clone();
+                let task = reactor.spawn_with_result(async move {
+                    let mut abandoned = Box::pin(task_lock.acquire());
+                    std::future::poll_fn(|context| match abandoned.as_mut().poll(context) {
+                        Poll::Pending => Poll::Ready(()),
+                        Poll::Ready(_) => panic!("the externally held lock must force queueing"),
+                    })
+                    .await;
+                    cooperative_yield().await;
+
+                    release_tx.send(()).unwrap();
+                    drop(abandoned);
+                    let release_deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match released_rx.try_recv() {
+                            Ok(()) => break,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                assert!(
+                                    Instant::now() < release_deadline,
+                                    "owner thread did not complete the non-fair release/drop race"
+                                );
+                                cooperative_yield().await;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                panic!("owner thread exited before releasing the lock")
+                            }
+                        }
+                    }
+
+                    let mut next = task_lock
+                        .try_acquire()
+                        .expect("the release/drop race must not strand non-fair ownership");
+                    *next += 1;
+                });
+
+                reactor.run();
+                task.unwrap_result();
+                owner.join().unwrap();
+                assert_eq!(*lock.try_acquire().unwrap(), 1);
+            }
+        }
+    };
+}
+
+nonfair_drop_cancellation_tests!(
+    dropping_unfair_lock_waiter_does_not_strand_ownership,
+    dropping_unfair_waiter_races_cross_thread_release_without_stranding,
+    CooperativeUnfairLock
+);
+nonfair_drop_cancellation_tests!(
+    dropping_reactor_aware_lock_waiter_does_not_strand_ownership,
+    dropping_reactor_aware_waiter_races_cross_thread_release_without_stranding,
+    CooperativeReactorAwareLock
+);
+
 // =============================================================================
 // Guard Behavior Tests (FairLock only - other locks have same behavior)
 // =============================================================================
@@ -154,7 +461,7 @@ fn test_lock_released_on_guard_drop() {
 #[case::unfair_lock(CooperativeUnfairLock::new_lock(0))]
 #[case::reactor_aware_lock(CooperativeReactorAwareLock::new_lock(0))]
 fn test_single_task<L: TestLock>(#[case] lock: L) {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let iterations = 50;
 
     let lock_clone = lock.clone();
@@ -179,7 +486,7 @@ fn test_single_task<L: TestLock>(#[case] lock: L) {
 #[case::unfair_lock(CooperativeUnfairLock::new_lock(0))]
 #[case::reactor_aware_lock(CooperativeReactorAwareLock::new_lock(0))]
 fn test_two_tasks_contention<L: TestLock>(#[case] lock: L) {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let iterations = 50;
 
     let lock1 = lock.clone();
@@ -213,7 +520,7 @@ fn test_two_tasks_contention<L: TestLock>(#[case] lock: L) {
 #[case::unfair_lock(CooperativeUnfairLock::new_lock(0))]
 #[case::reactor_aware_lock(CooperativeReactorAwareLock::new_lock(0))]
 fn test_many_tasks_contention<L: TestLock>(#[case] lock: L) {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let num_tasks = 10;
     let iterations_per_task = 20;
 
@@ -511,7 +818,7 @@ fn test_varied_hold_times<L: TestLock>(#[case] lock: L) {
 #[case::unfair_lock(CooperativeUnfairLock::new_lock(0))]
 #[case::reactor_aware_lock(CooperativeReactorAwareLock::new_lock(0))]
 fn test_single_reactor_many_tasks<L: TestLock>(#[case] lock: L) {
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
 
     let num_tasks = 100;
     let iterations_per_task = 50;

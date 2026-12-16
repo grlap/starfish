@@ -1,17 +1,19 @@
 //! Validation: production `SkipList<MapEntry<K,V>>` map (value-CAS UPDATE, claim-first
 //! tombstone REMOVE) under REAL EpochGuard reclamation. Exercises `insert`/`update`/
 //! `remove` (`MapCollection`), the zero-copy guarded read `get_ref` (returns a
-//! `GuardedRef<V>` whose deref reads the value under its own pinned guard), and
-//! `SortedCollection::iter`. Run under ASan to prove the value-CAS update, the claim
-//! path, and the guarded value read are use-after-free-free — the failure class of the
-//! removed SkipList *helping* node-replacement UPDATE (the non-helping node-replacement
-//! in SortedList/SkipTrie is validated epoch-safe by the sibling tests).
+//! `GuardedRef<V>` whose deref reads the value under its own pinned guard),
+//! and sorted iteration under concurrent churn. The sibling
+//! skip_list_map_reclamation suite checks held values and iterator repinning.
+//! Run both under ASan to detect use-after-free in the value-CAS update,
+//! claim path, guarded value reads, and epoch-backed iterator repinning, as in
+//! the removed SkipList *helping* node-replacement UPDATE (the non-helping
+//! node-replacement in SortedList/SkipTrie is validated epoch-safe by the sibling tests).
 //!
-//! ASan invocation (the UAF check only happens under the sanitizer):
+//! ASan invocation (automated via `.github/scripts/check-reclamation-gate.sh`):
 //! ```text
 //! RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p starfish-crossbeam \
-//!   --target x86_64-unknown-linux-gnu --test skip_list_map_epoch \
-//!   --test sorted_list_map_epoch --test skip_trie_map_epoch
+//!   --target x86_64-unknown-linux-gnu --test skip_list_map_epoch --test skip_list_map_reclamation \
+//!   --test skip_list_pair_epoch --test sorted_list_map_epoch --test skip_trie_map_epoch
 //! ```
 
 use starfish_core::data_structures::{MapCollection, MapEntry, SkipList, SortedCollection};
@@ -49,7 +51,7 @@ fn epoch_map_presence_iter() {
                 s ^= s >> 7;
                 s ^= s << 17;
                 let k = (s % KEYS as u64) as i32;
-                MapCollection::update(&*m, k, s);
+                assert!(MapCollection::update(&*m, k, s));
             }
         }));
     }
@@ -126,7 +128,7 @@ fn epoch_map_choke() {
             let mut s = 0x1234567u64 ^ (t as u64);
             while !stop.load(Ordering::Relaxed) {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                MapCollection::update(&*m, HOT, s);
+                assert!(MapCollection::update(&*m, HOT, s));
             }
         }));
     }
@@ -174,6 +176,9 @@ fn epoch_map_choke() {
     assert!(!fail.load(Ordering::Relaxed));
 }
 
+#[path = "support/skip_list_churn.rs"]
+mod churn;
+
 /// TST-8(a): the previously-untested interleavings — `remove` racing `update`,
 /// `get_ref`, AND `insert` of the same keys, under real EpochGuard reclamation.
 ///
@@ -183,16 +188,13 @@ fn epoch_map_choke() {
 /// waits on the remover. Invariants asserted:
 /// - STABLE keys (never removed): `absent == 0` and updates never fail — a remover
 ///   churning other keys must not make a stable key transiently vanish.
-/// - CHURN keys: at quiescence, `initial + inserts_ok - removes_ok == present` — every
-///   successful remove returned exactly one owned value and every successful insert
-///   produced exactly one entry (a lost update/insert or double-remove breaks the
-///   balance).
+/// - Every churn key undergoes repeated successful removals and insertions.
+///   Per-key accounting must agree with membership, length and sorted iteration.
 /// - Node + value reclamation: remove retires both the claimed value and the node
 ///   under ASan this is the claim-path UAF check.
 #[test]
 fn epoch_map_update_remove_insert_churn() {
-    const STABLE: i32 = 256;
-    const CHURN: i32 = 64; // keys STABLE..STABLE+CHURN
+    use churn::{CHURN, STABLE};
     const SECS: u64 = 6;
     let map = Arc::new(Map::default());
     for k in 0..(STABLE + CHURN) {
@@ -201,8 +203,7 @@ fn epoch_map_update_remove_insert_churn() {
     let stop = Arc::new(AtomicBool::new(false));
     let fail = Arc::new(AtomicBool::new(false));
     let absent_stable = Arc::new(AtomicU64::new(0));
-    let inserts_ok = Arc::new(AtomicU64::new(0));
-    let removes_ok = Arc::new(AtomicU64::new(0));
+    let churn_hits = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
 
     // Updaters: hammer BOTH stable and churn keys (update racing remove on churn).
@@ -223,33 +224,11 @@ fn epoch_map_update_remove_insert_churn() {
             }
         }));
     }
-    // Removers + re-inserters on churn keys: remove claims the value, retires value
-    // and node; insert helps finish claim->mark tombstone windows it runs into.
-    for t in 0..6 {
-        let (m, stop, ins, rem) = (
-            map.clone(),
-            stop.clone(),
-            inserts_ok.clone(),
-            removes_ok.clone(),
-        );
-        handles.push(std::thread::spawn(move || {
-            let mut s = 0xDEADBEEFu64 ^ ((t as u64) << 32);
-            while !stop.load(Ordering::Relaxed) {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let k = STABLE + (s % CHURN as u64) as i32;
-                if s & 1 == 0 {
-                    if MapCollection::remove(&*m, &k).is_some() {
-                        rem.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else if MapCollection::insert(&*m, k, s) {
-                    ins.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }));
-    }
+    let writers = churn::spawn_writers(&map, &stop);
     // Readers: stable keys must never read absent; churn keys exercise the
     // tombstone-gated read paths (get_ref + find_and_apply) racing claim+retire.
     for r in 0..6 {
+        let hits = churn_hits.clone();
         let (m, stop, absent, fail) = (
             map.clone(),
             stop.clone(),
@@ -258,6 +237,7 @@ fn epoch_map_update_remove_insert_churn() {
         );
         handles.push(std::thread::spawn(move || {
             let mut s = 0x2545F4914F6CDD1Du64 ^ (r as u64);
+            let mut observed = 0;
             while !stop.load(Ordering::Relaxed) {
                 s ^= s << 13;
                 s ^= s >> 7;
@@ -273,8 +253,13 @@ fn epoch_map_update_remove_insert_churn() {
                     }
                 }
                 let churn_k = STABLE + (s % CHURN as u64) as i32;
+                if let Some(value) = m.get_ref(&churn_k) {
+                    std::hint::black_box(*value);
+                    observed += 1;
+                }
                 std::hint::black_box(MapCollection::find_and_apply(&*m, &churn_k, |_, v| *v));
             }
+            hits.fetch_add(observed, Ordering::Relaxed);
         }));
     }
 
@@ -287,27 +272,14 @@ fn epoch_map_update_remove_insert_churn() {
         h.join().unwrap();
     }
 
-    // Quiescent accounting on churn keys: initial + inserts_ok - removes_ok == present.
-    let present_churn = (STABLE..STABLE + CHURN)
-        .filter(|k| MapCollection::contains(&*map, k))
-        .count() as i64;
-    let expected = CHURN as i64 + inserts_ok.load(Ordering::Relaxed) as i64
-        - removes_ok.load(Ordering::Relaxed) as i64;
-    let fv = keys(&map);
-    let sorted_ok = fv.windows(2).all(|w| w[0] < w[1]);
-    eprintln!(
-        "[MAP CHURN {SECS}s] absent_stable={} inserts_ok={} removes_ok={} present_churn={present_churn} expected={expected} sorted_ok={sorted_ok}",
-        absent_stable.load(Ordering::Relaxed),
-        inserts_ok.load(Ordering::Relaxed),
-        removes_ok.load(Ordering::Relaxed),
+    churn::check(&map, writers);
+    assert!(
+        churn_hits.load(Ordering::Relaxed) > 0,
+        "no successful churn get_ref"
     );
+    assert_eq!(absent_stable.load(Ordering::Relaxed), 0);
     assert!(
         !fail.load(Ordering::Relaxed),
-        "stable-key invariant violated"
+        "stable-key or iteration invariant violated"
     );
-    assert_eq!(
-        present_churn, expected,
-        "insert/remove accounting unbalanced"
-    );
-    assert!(sorted_ok, "iteration order corrupted");
 }

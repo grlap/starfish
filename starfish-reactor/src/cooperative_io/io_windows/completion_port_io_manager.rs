@@ -6,7 +6,7 @@
 //! non-blocking from `completed_io`, blocking (deadline-bounded) from
 //! `wait_for_io`. There is no dedicated completion-handler thread; the former
 //! handler thread, its `SegQueue`, and the CAS-on-`hEvent` rendezvous were
-//! removed when idle sleeping landed (former trackers #5/#59) — the reactor blocking
+//! removed when idle sleeping landed — the reactor blocking
 //! directly in the kernel dequeue is both the sleep mechanism and a net
 //! simplification.
 //!
@@ -17,7 +17,7 @@
 //!    captures the field at submission, and a set low bit at that moment
 //!    suppresses the completion-port notification entirely. The kernel never
 //!    touches the field afterwards, so `register_io_wait` stores the owning
-//!    `IOWaitFuture`'s address in it and the dequeue path reads it back.
+//!    `IOOperationFuture`'s address in it and the dequeue path reads it back.
 //!    Both run on the reactor thread, and the reactor never dequeues between
 //!    issuing an operation and registering it (the poll that parks the task
 //!    runs in between, with no `completed_io`/`wait_for_io` call), so every
@@ -43,9 +43,15 @@
 //!    which is safe because any work enqueued before a wake is observed by
 //!    the reactor's post-sleeping-flag queue re-check before it blocks
 //!    again.
+//! 4. **Terminal drain waits for cancellation packets.** Registered waits are
+//!    tracked owner-locally. Teardown calls `CancelIoEx` and returns only
+//!    runtimes whose completion packets prove Windows released their
+//!    `OVERLAPPED` storage. An outstanding operation at the terminal deadline
+//!    stays owned while the reactor reports the shutdown panic.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 use ctor::{ctor, dtor};
@@ -54,12 +60,12 @@ use windows::Win32::Networking::WinSock::{WSACleanup, WSADATA, WSAStartup};
 use windows::Win32::System::IO::CancelIoEx;
 
 use crate::cooperative_io::io_manager::{
-    IOManager, IOManagerCreateOptions, IOManagerHolder, WaitResult,
+    IOManager, IOManagerCreateOptions, IOManagerHolder, IOWaker, WaitResult,
 };
 use crate::reactor::FutureRuntime;
 
-use super::io_wait_future::IOWaitFuture;
 use super::iocp::{CompletionStatus, IoCompletionPort};
+use crate::cooperative_io::io_operation_future::IOOperationFuture;
 
 /// Completion key reserved for wake packets posted by [`IOManager::wake`].
 /// Real handles are associated with the manager's address as their key
@@ -83,6 +89,7 @@ pub(crate) struct CompletionPortIOManager {
     /// `active_io` at delivery (module invariant 2).
     completed: VecDeque<CompletionStatus>,
     active_io: usize,
+    pending_io_futures: Vec<*const IOOperationFuture>,
 }
 
 impl CompletionPortIOManager {
@@ -92,6 +99,7 @@ impl CompletionPortIOManager {
             io_completion_port: IoCompletionPort::new(1)?,
             completed: VecDeque::new(),
             active_io: 0,
+            pending_io_futures: Vec::new(),
         })
     }
 
@@ -154,9 +162,9 @@ impl IOManager for CompletionPortIOManager {
     /// Every delivered packet is guaranteed to have `future_runtime` set,
     /// because its `hEvent` was written by `register_io_wait` (which runs
     /// strictly before the packet can be dequeued — module invariant 1) and
-    /// registration follows `set_future_runtime` in the reactor's IOWait
+    /// registration follows `IOOperationFuture::park` in the reactor's IOWait
     /// scheduling path.
-    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOWaitFuture)> {
+    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOOperationFuture)> {
         if self.completed.is_empty() {
             if self.active_io == 0 {
                 // Nothing in flight: skip the syscall. Wake packets may sit
@@ -170,19 +178,19 @@ impl IOManager for CompletionPortIOManager {
 
         let io_completed_status = self.completed.pop_front()?;
 
-        // hEvent carries the IOWaitFuture address stored by register_io_wait
+        // hEvent carries the IOOperationFuture address stored by register_io_wait
         // (module invariant 1).
         //
         // SAFETY: the packet's OVERLAPPED lives in the parked task's async-fn
         // frame, which stays alive until the task's runtime is delivered
         // below; this (reactor) thread is the only accessor post-submission.
         let io_wait_future_ptr =
-            unsafe { (*io_completed_status.overlapped).hEvent.0 } as *mut IOWaitFuture;
+            unsafe { (*io_completed_status.overlapped).hEvent.0 } as *mut IOOperationFuture;
 
         debug_assert!(
             !io_wait_future_ptr.is_null(),
             "completion packet for an unregistered operation — handle used \
-             from a foreign reactor thread? (tracker #47)"
+             from a foreign reactor thread? (issue w-a69e54c5fc0d)"
         );
 
         // SAFETY: module invariant 1 — register_io_wait stored this pointer
@@ -192,6 +200,12 @@ impl IOManager for CompletionPortIOManager {
 
         assert!(io_wait_future.is_completed());
         self.active_io -= 1;
+        let pending_index = self
+            .pending_io_futures
+            .iter()
+            .position(|pending| ptr::eq(*pending, io_wait_future_ptr))
+            .expect("completed IOCP future must remain registered");
+        self.pending_io_futures.swap_remove(pending_index);
 
         Some((
             io_wait_future.take_future_runtime().unwrap(),
@@ -205,19 +219,25 @@ impl IOManager for CompletionPortIOManager {
     /// path can route the completion packet back to it (module invariant 1).
     fn register_io_wait(
         &mut self,
-        io_wait_future_ptr: *const IOWaitFuture,
+        io_wait_future_ptr: *const IOOperationFuture,
     ) -> Result<(), io::Error> {
-        // SAFETY: the reactor passes a pointer to a live, pinned IOWaitFuture
+        // SAFETY: the reactor passes a pointer to a live, pinned IOOperationFuture
         // it has just parked (ScheduleReason::IOWait handling).
         let io_wait_future = unsafe { &*io_wait_future_ptr };
+
+        // SAFETY: registration owns the parked runtime until completion or drain.
+        unsafe { io_wait_future.operation.issue.call()? };
 
         // SAFETY: `overlapped` is valid for the future's lifetime (both live
         // in the same async-fn frame). No concurrent access: the kernel
         // captured hEvent (0) at submission and never touches the field
         // again, and this (reactor) thread is the only other accessor.
-        unsafe { (*io_wait_future.overlapped).hEvent = HANDLE(io_wait_future_ptr as isize) };
+        unsafe {
+            (*io_wait_future.operation.overlapped).hEvent = HANDLE(io_wait_future_ptr as isize)
+        };
 
         self.active_io += 1;
+        self.pending_io_futures.push(io_wait_future_ptr);
 
         Ok(())
     }
@@ -227,12 +247,45 @@ impl IOManager for CompletionPortIOManager {
     /// The cancelled operation still completes through the port (with
     /// `ERROR_OPERATION_ABORTED`), so its accounting slot is released by the
     /// normal delivery path.
-    fn cancel_io_wait(&mut self, io_wait_future_ptr: *const IOWaitFuture) -> Result<(), io::Error> {
+    fn cancel_io_wait(
+        &mut self,
+        io_wait_future_ptr: *const IOOperationFuture,
+    ) -> Result<(), io::Error> {
         let io_future_wait = unsafe { &*io_wait_future_ptr };
 
-        unsafe { CancelIoEx(io_future_wait.handle, Some(io_future_wait.overlapped)) }?;
+        unsafe {
+            CancelIoEx(
+                io_future_wait.operation.handle,
+                Some(io_future_wait.operation.overlapped),
+            )
+        }?;
 
         Ok(())
+    }
+
+    fn drain_terminated_io(&mut self, deadline: Instant) -> Vec<FutureRuntime> {
+        for io_wait_future_ptr in self.pending_io_futures.clone() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = self.cancel_io_wait(io_wait_future_ptr);
+        }
+
+        // CancelIoEx can race normal completion or the driver can refuse it.
+        // Only the original operation's completion releases its parked owner.
+        let mut runtimes = Vec::with_capacity(self.active_io);
+        while self.has_active_io() {
+            if let Some((runtime, _)) = self.completed_io() {
+                runtimes.push(runtime);
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                self.wait_for_io(Some(remaining));
+            }
+        }
+        runtimes
     }
 
     /// See [`IOManager::wait_for_io`].
@@ -285,11 +338,13 @@ impl IOManager for CompletionPortIOManager {
     /// See [`IOManager::wake`]. Thread-safe: `PostQueuedCompletionStatus` is
     /// documented safe from any thread, and no manager state is touched.
     fn wake(&self) {
-        let _ = self.io_completion_port.post_queued(CompletionStatus {
-            byte_count: 0,
-            completion_key: WAKEUP_KEY,
-            overlapped: ptr::null_mut(),
-        });
+        CompletionPortWaker::wake_port(&self.io_completion_port);
+    }
+
+    fn waker(&self) -> Arc<dyn IOWaker> {
+        Arc::new(CompletionPortWaker {
+            io_completion_port: self.io_completion_port.clone(),
+        })
     }
 
     fn as_any(&mut self) -> &mut dyn std::any::Any
@@ -297,6 +352,26 @@ impl IOManager for CompletionPortIOManager {
         Self: 'static,
     {
         self
+    }
+}
+
+struct CompletionPortWaker {
+    io_completion_port: IoCompletionPort,
+}
+
+impl CompletionPortWaker {
+    fn wake_port(io_completion_port: &IoCompletionPort) {
+        let _ = io_completion_port.post_queued(CompletionStatus {
+            byte_count: 0,
+            completion_key: WAKEUP_KEY,
+            overlapped: ptr::null_mut(),
+        });
+    }
+}
+
+impl IOWaker for CompletionPortWaker {
+    fn wake(&self) {
+        Self::wake_port(&self.io_completion_port);
     }
 }
 

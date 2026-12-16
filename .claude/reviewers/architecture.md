@@ -4,16 +4,22 @@ Focus: Structural integrity, crate boundaries, patterns, consistency.
 
 ## What to check
 
-1. **Crate dependency direction**: Dependencies flow downward only:
+1. **Crate dependency direction**: Dependencies flow downward only. Read each
+   row as `crate: direct production dependencies`; dev-dependencies are
+   excluded:
+   ```text
+   starfish-core:      —
+   starfish-reactor:   starfish-core
+   starfish-tls:       starfish-core, starfish-reactor
+   starfish-epoch:     starfish-core, starfish-reactor
+   starfish-storage:   starfish-core
+   starfish-crossbeam: starfish-core
+   starfish-quic:      starfish-reactor
+   starfish-http:      starfish-reactor, starfish-tls, starfish-quic
    ```
-   starfish-core (foundation)
-   ├→ starfish-reactor (core)
-   │  ├→ starfish-tls (core, reactor)
-   │  └→ starfish-epoch (core, reactor)
-   │     └→ starfish-storage (core, epoch)
-   ├→ starfish-http (core)
-   └→ starfish-crossbeam (core)
-   ```
+   Storage currently uses `starfish-epoch` and `starfish-reactor` only in
+   tests. The planned concurrent index adapter would use `starfish-epoch`
+   in production.
    Flag any code that creates upward or circular dependencies.
 
 2. **Module boundaries**: Is the change in the right module? Does it belong in a different crate?

@@ -4,16 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-fastrand = "2.3.0"
-mimalloc = "0.1.47"
-rand = "0.9.2"
-starfish-core = { version = "0.1.0", path = "../starfish-core" }
-starfish-epoch = { version = "0.1.0", path = "../starfish-epoch" }
+starfish-core = { version = "0.1.0", path = "../starfish-core", default-features = false }
 
 [dev-dependencies]
-criterion = "0.5"
-parking_lot = "0.12"
-rstest = "0.18"
-serial_test = "3.2.0"
+starfish-epoch = { version = "0.1.0", path = "../starfish-epoch" }
+starfish-reactor = { version = "0.1.0", path = "../starfish-reactor" }
 
-
+# Keep starfish-epoch's global allocator out of the other integration tests.
+[[test]]
+name = "version_index_domain"
+path = "tests/version_index/domain.rs"

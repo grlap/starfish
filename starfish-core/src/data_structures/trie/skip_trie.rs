@@ -11,13 +11,14 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
+use crate::data_structures::hash::map_collection::facade;
 use crate::data_structures::hash::{MapCollection, MapCollectionInternal, MapNode};
 use crate::data_structures::internal::{MarkedPtr, UnpublishedNode, load_consume};
 use crate::data_structures::pair::Pair;
 use crate::data_structures::{
     CollectionNode, NodePosition, SortedCollection, SortedCollectionInternal,
 };
-use crate::guard::Guard;
+use crate::guard::{Guard, Reclaims};
 
 /// Order-preserving bit encoding for x-fast trie prefix computation.
 ///
@@ -273,9 +274,12 @@ fn log_log_u(u: usize) -> usize {
 /// Node in the truncated skiplist component of the SkipTrie.
 ///
 /// Uses the flexible array member (FAM) pattern for a single heap allocation
-/// per node: the struct fields and the next-pointer array are laid out
-/// contiguously in memory. This halves allocator pressure compared to a
-/// separate `Box<[AtomicPtr]>` and improves cache locality.
+/// per node: the `SkipTrieNode<T>` header occupies `[0..size_of::<Self>())`, and
+/// the `height + 1` next-pointer slots (`[next[0], ..., next[height]]`) begin
+/// strictly at byte offset `size_of::<SkipTrieNode<T>>()` (after any trailing
+/// header padding); see `SkipTrieNode::layout_and_tower_offset`. This halves
+/// allocator pressure compared to a separate `Box<[AtomicPtr]>` and improves
+/// cache locality without letting `&SkipTrieNode<T>` overlap the atomic tower.
 ///
 /// Logical deletion is encoded via pointer marking on the `next` pointers
 /// (using MarkedPtr LSB flags), not via a separate boolean field. A node is
@@ -286,39 +290,58 @@ fn log_log_u(u: usize) -> usize {
 pub struct SkipTrieNode<T> {
     key: MaybeUninit<T>,
     height_flags: u8,
-    // Flexible array: pointers are allocated inline after this struct.
-    // Layout: [next[0], next[1], ..., next[height]]
-    // Total: height + 1 pointers (levels 0..=height)
-    pointers: [AtomicPtr<SkipTrieNode<T>>; 0],
+    // Immutable encoding used to publish and clear this node's prefix slots.
+    // Unindexed nodes and the head store zero.
+    index_bits: u64,
+    // Zero-sized alignment anchor ensuring:
+    // 1. `align_of::<SkipTrieNode<T>>() >= align_of::<AtomicPtr<Self>>()` (>= 4 on
+    //    32-bit, >= 8 on 64-bit), so `MarkedPtr`'s 2 low tag bits are always 0.
+    // 2. `size_of::<SkipTrieNode<T>>()` is always a multiple of
+    //    `align_of::<AtomicPtr<Self>>()`, so the flexible tower array
+    //    `[next[0], ..., next[height]]` placed at byte offset
+    //    `size_of::<SkipTrieNode<T>>()` is always aligned and NEVER overlaps
+    //    `SkipTrieNode<T>`'s trailing padding even when
+    //    `align_of::<T>() > align_of::<AtomicPtr<Self>>()` (e.g. `Pair<u64, u128>`
+    //    or `Pair<u64, Aligned64>`).
+    _tower_align: [AtomicPtr<SkipTrieNode<T>>; 0],
 }
 
 const SKIP_TRIE_SENTINEL_FLAG: u8 = 0x80;
 
 impl<T> SkipTrieNode<T> {
+    /// Calculate layout and tower byte offset for a node with given height.
+    /// Allocates `height + 1` pointers (levels `0..=height`) starting strictly
+    /// at byte offset `size_of::<Self>()`.
+    #[inline]
+    fn layout_and_tower_offset(height: usize) -> (Layout, usize) {
+        let (layout, tower_offset) = Layout::new::<Self>()
+            .extend(Layout::array::<AtomicPtr<Self>>(height + 1).unwrap())
+            .unwrap();
+        debug_assert_eq!(tower_offset, std::mem::size_of::<Self>());
+        (layout.pad_to_align(), tower_offset)
+    }
+
     /// Calculate layout for a node with given height.
     /// Allocates height + 1 pointers (levels 0..=height).
     fn get_layout(height: usize) -> Layout {
-        Layout::new::<Self>()
-            .extend(Layout::array::<AtomicPtr<Self>>(height + 1).unwrap())
-            .unwrap()
-            .0
-            .pad_to_align()
+        Self::layout_and_tower_offset(height).0
     }
 
     /// Allocate and initialize a new data node with a key.
-    fn alloc_with_key(key: T, height: usize) -> *mut Self {
+    fn alloc_with_key(key: T, height: usize, index_bits: u64) -> *mut Self {
         debug_assert!(
             height <= 127,
             "height {height} would corrupt sentinel flag bit"
         );
-        // SAFETY: Layout is computed from the node struct + flexible array of
-        // `height + 1` AtomicPtrs. `alloc` returns a valid, aligned, non-null
-        // pointer (or we abort via `handle_alloc_error`). We field-initialize
-        // via `addr_of_mut!` + `write` to avoid creating an intermediate
-        // reference to uninitialized memory, and zero-initialize the pointer
-        // array to null (valid for AtomicPtr).
+        // SAFETY: Layout is computed from the node header + flexible array of
+        // `height + 1` AtomicPtrs starting at `size_of::<Self>()`. `alloc`
+        // returns a valid, aligned, non-null pointer (or we abort via
+        // `handle_alloc_error`). We field-initialize via `addr_of_mut!` +
+        // `write` to avoid creating an intermediate reference to uninitialized
+        // memory, and zero-initialize the pointer array to null (valid for
+        // AtomicPtr).
         unsafe {
-            let layout = Self::get_layout(height);
+            let (layout, tower_offset) = Self::layout_and_tower_offset(height);
             let ptr = alloc(layout) as *mut Self;
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
@@ -326,9 +349,12 @@ impl<T> SkipTrieNode<T> {
 
             ptr::addr_of_mut!((*ptr).key).write(MaybeUninit::new(key));
             ptr::addr_of_mut!((*ptr).height_flags).write(height as u8);
+            ptr::addr_of_mut!((*ptr).index_bits).write(index_bits);
 
-            // Zero-initialize all height+1 pointers to null
-            ptr::addr_of_mut!((*ptr).pointers)
+            // Zero-initialize all `height + 1` tower pointers to null at
+            // `tower_offset == size_of::<Self>()`.
+            ptr.cast::<u8>()
+                .add(tower_offset)
                 .cast::<AtomicPtr<Self>>()
                 .write_bytes(0, height + 1);
 
@@ -341,29 +367,15 @@ impl<T> SkipTrieNode<T> {
     where
         T: Default,
     {
-        debug_assert!(
-            height <= 127,
-            "height {height} would corrupt sentinel flag bit"
-        );
-        // SAFETY: Same as `alloc_with_key`. Sentinel key is a valid
-        // `T::default()` wrapped in MaybeUninit, so the key is always
-        // initialized and can be dropped normally.
+        let node = Self::alloc_with_key(T::default(), height, 0);
+        // SAFETY: the initialized node is exclusively owned until publication;
+        // updating `height_flags` via raw pointers avoids creating a
+        // `&mut SkipTrieNode<T>`.
         unsafe {
-            let layout = Self::get_layout(height);
-            let ptr = alloc(layout) as *mut Self;
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-
-            ptr::addr_of_mut!((*ptr).key).write(MaybeUninit::new(T::default()));
-            ptr::addr_of_mut!((*ptr).height_flags).write(height as u8 | SKIP_TRIE_SENTINEL_FLAG);
-
-            ptr::addr_of_mut!((*ptr).pointers)
-                .cast::<AtomicPtr<Self>>()
-                .write_bytes(0, height + 1);
-
-            ptr
+            let hf = ptr::addr_of_mut!((*node).height_flags);
+            hf.write(hf.read() | SKIP_TRIE_SENTINEL_FLAG);
         }
+        node
     }
 
     /// Deallocate a node, dropping the key value.
@@ -377,7 +389,7 @@ impl<T> SkipTrieNode<T> {
         // drop the key (always valid — sentinels use T::default()), then dealloc
         // with the matching layout.
         unsafe {
-            let height = ((*ptr).height_flags & !SKIP_TRIE_SENTINEL_FLAG) as usize;
+            let height = Self::height_raw(ptr);
             let layout = Self::get_layout(height);
 
             // Key is always initialized (data: alloc_with_key, sentinel: T::default())
@@ -408,93 +420,155 @@ impl<T> SkipTrieNode<T> {
         (self.height_flags & !SKIP_TRIE_SENTINEL_FLAG) as usize
     }
 
+    /// Read node height from a raw pointer without creating a `&SkipTrieNode<T>` reference.
+    ///
+    /// # Safety
+    /// `node` must point to a live, initialized `SkipTrieNode<T>` header.
+    #[inline(always)]
+    unsafe fn height_raw(node: *const Self) -> usize {
+        // SAFETY: caller guarantees `node` points to an initialized header.
+        unsafe { ((*ptr::addr_of!((*node).height_flags)) & !SKIP_TRIE_SENTINEL_FLAG) as usize }
+    }
+
     // =========================================================================
     // Pointer access (FAM)
     // =========================================================================
 
-    /// Get reference to the AtomicPtr at given index in the flexible array.
+    /// Raw pointer to the AtomicPtr slot at `index` in the flexible tower array.
+    ///
+    /// Takes a RAW node pointer and offsets strictly to `size_of::<SkipTrieNode<T>>()`
+    /// — never through `&SkipTrieNode<T>`/`&self` and never into `SkipTrieNode<T>`'s
+    /// trailing padding. Because the tower starts strictly past
+    /// `size_of::<SkipTrieNode<T>>()` (for every `T` alignment, including
+    /// `Pair<u64, u128>` and `Pair<u64, Aligned64>`), `&SkipTrieNode<T>`
+    /// references used for in-struct fields (`key`, `height_flags`, `index_bits`)
+    /// never overlap concurrent atomic writes to `next[0..=height]`, while raw
+    /// pointers preserve whole-allocation provenance over the tower.
+    ///
+    /// # Safety
+    /// - `node` must be a non-null, untagged base pointer (zero low mark bits) to a
+    ///   live `alloc_with_key` or `alloc_sentinel` allocation.
+    /// - `node` must retain provenance covering the entire allocation (header plus
+    ///   all `height + 1` tower slots) — never derived from a `&SkipTrieNode<T>`
+    ///   header reference.
+    /// - `node`'s header (`height_flags`) and tower slots must be fully initialized,
+    ///   and any shared caller must already have synchronized with `node`'s
+    ///   publication (guard protection alone guarantees lifetime, not visibility
+    ///   of initialization; note that ARM/AArch64 traversal via `SkipTrieNode::get_next`
+    ///   currently still relies on `load_consume` rather than `Acquire`, tracked as
+    ///   known caller gap `w-a35c7e50d777`).
+    /// - `index <= height(node)`.
     #[inline(always)]
-    unsafe fn pointer_at(&self, index: usize) -> &AtomicPtr<SkipTrieNode<T>> {
-        debug_assert!(
-            index <= self.height(),
-            "level {index} > height {}",
-            self.height()
-        );
-        // SAFETY: Callers guarantee `index <= height` (validated at call sites;
-        // debug_assert catches violations in debug builds). The flexible array
-        // was allocated with `height + 1` AtomicPtrs and initialized in
-        // `alloc_with_key`/`alloc_sentinel`, so `pointers.as_ptr().add(index)`
-        // is within bounds and properly aligned.
-        unsafe { &*self.pointers.as_ptr().add(index) }
+    unsafe fn tower_slot(node: *mut Self, index: usize) -> *const AtomicPtr<SkipTrieNode<T>> {
+        // SAFETY: caller guarantees `node` is an untagged base pointer with
+        // whole-allocation provenance and `index <= height`; the slot lies at
+        // byte offset `size_of::<Self>() + index * size_of::<AtomicPtr<Self>>()`
+        // within the node's single allocation and was initialized by `alloc_with_key`
+        // / `alloc_sentinel`. Byte offsetting from the raw pointer preserves `node`'s
+        // whole-allocation provenance.
+        unsafe {
+            debug_assert!(
+                index <= Self::height_raw(node),
+                "level {index} > height {}",
+                Self::height_raw(node)
+            );
+            node.cast::<u8>()
+                .add(std::mem::size_of::<Self>())
+                .cast::<AtomicPtr<SkipTrieNode<T>>>()
+                .add(index)
+        }
     }
 
     // =========================================================================
-    // Next pointer accessors (mirrors SkipNode's interface)
+    // Next pointer accessors (indices 0..=height) — raw-pointer based, see
+    // `tower_slot` for the provenance rationale.
     // =========================================================================
 
     /// Check if this node is logically deleted (level-0 next pointer is DELETE-marked).
+    ///
+    /// # Safety
+    /// `node` must satisfy [`Self::tower_slot`]'s contract for level `0` (live,
+    /// untagged, guard-protected or owned base pointer with whole-allocation provenance).
     #[inline]
-    fn is_logically_deleted(&self) -> bool {
-        // SAFETY: Level 0 is always valid (all nodes have height >= 0).
-        let next0 = unsafe { self.pointer_at(0) }.load(Ordering::Acquire);
+    unsafe fn is_logically_deleted(node: *mut Self) -> bool {
+        // SAFETY: Level 0 is always valid (all nodes have height >= 0); `tower_slot`
+        // preserves whole-allocation provenance.
+        let next0 = unsafe { (*Self::tower_slot(node, 0)).load(Ordering::Acquire) };
         MarkedPtr::new(next0).is_delete_marked()
     }
 
-    /// Load next pointer at level (consume ordering).
-    /// Uses load_consume: Relaxed + compiler_fence on ARM (plain `ldr`),
-    /// Acquire on x86 (plain `mov` under TSO). Safe for pointer-chasing
-    /// traversals where data-dependency ordering suffices.
+    /// Load a routing link through `load_consume`. On ARM and AArch64 the
+    /// helper relies on hardware address dependencies. Elsewhere it uses Acquire.
+    ///
+    /// # Safety
+    /// `node` and `level` must satisfy [`Self::tower_slot`]'s contract (live,
+    /// untagged, guard-protected or owned base pointer with whole-allocation
+    /// provenance and `level <= height(node)`).
     #[inline(always)]
-    fn get_next(&self, level: usize) -> *mut SkipTrieNode<T> {
-        // SAFETY: Callers guarantee `level <= height`.
-        unsafe { load_consume(self.pointer_at(level)) }
+    unsafe fn get_next(node: *mut Self, level: usize) -> *mut SkipTrieNode<T> {
+        // SAFETY: slot derived with whole-allocation provenance; a shared reference
+        // to ONE in-bounds, initialized AtomicPtr is created only for the atomic op.
+        unsafe { load_consume(&*Self::tower_slot(node, level)) }
     }
 
     /// Store next pointer at level (Relaxed ordering).
     /// Used for initial setup of unpublished nodes before CAS-linking.
+    ///
+    /// # Safety
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]); additionally the store
+    /// must not race readers in a way the protocol forbids (only used on unpublished
+    /// levels).
     #[inline(always)]
-    fn set_next_relaxed(&self, level: usize, ptr: *mut SkipTrieNode<T>) {
-        // SAFETY: Callers guarantee `level <= height`.
-        unsafe { self.pointer_at(level) }.store(ptr, Ordering::Relaxed)
+    unsafe fn set_next_relaxed(node: *mut Self, level: usize, ptr: *mut SkipTrieNode<T>) {
+        // SAFETY: see `tower_slot`; in-bounds initialized AtomicPtr.
+        unsafe { (*Self::tower_slot(node, level)).store(ptr, Ordering::Relaxed) }
     }
 
     /// Weak CAS next pointer at level (Release/Acquire ordering).
+    ///
+    /// # Safety
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]).
     #[inline(always)]
-    fn cas_next_weak(
-        &self,
+    unsafe fn cas_next_weak(
+        node: *mut Self,
         level: usize,
         expected: *mut SkipTrieNode<T>,
         new: *mut SkipTrieNode<T>,
     ) -> Result<*mut SkipTrieNode<T>, *mut SkipTrieNode<T>> {
-        // SAFETY: Callers guarantee `level <= height`.
-        // Acquire on failure is required because `unlink_at_level` may
-        // dereference the returned pointer immediately after a failed CAS.
-        // (unsound on weakly-ordered architectures without it).
-        unsafe { self.pointer_at(level) }.compare_exchange_weak(
-            expected,
-            new,
-            Ordering::Release,
-            Ordering::Acquire,
-        )
+        // SAFETY: see `tower_slot`. Acquire on failure is required because
+        // `unlink_at_level` may dereference the returned pointer immediately
+        // after a failed CAS (unsound on weakly-ordered architectures without it).
+        unsafe {
+            (*Self::tower_slot(node, level)).compare_exchange_weak(
+                expected,
+                new,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+        }
     }
 
     /// Strong CAS next pointer at level (Release/Acquire ordering).
+    ///
+    /// # Safety
+    /// Same as [`Self::get_next`] (and [`Self::tower_slot`]).
     #[inline(always)]
-    fn cas_next(
-        &self,
+    unsafe fn cas_next(
+        node: *mut Self,
         level: usize,
         expected: *mut SkipTrieNode<T>,
         new: *mut SkipTrieNode<T>,
     ) -> Result<*mut SkipTrieNode<T>, *mut SkipTrieNode<T>> {
-        // SAFETY: Callers guarantee `level <= height`.
-        // Same rationale as `cas_next_weak`: callers may inspect the failure
-        // value as a published node pointer before retrying.
-        unsafe { self.pointer_at(level) }.compare_exchange(
-            expected,
-            new,
-            Ordering::Release,
-            Ordering::Acquire,
-        )
+        // SAFETY: see `tower_slot`. Same rationale as `cas_next_weak`: callers
+        // may inspect the failure value as a published node pointer before retrying.
+        unsafe {
+            (*Self::tower_slot(node, level)).compare_exchange(
+                expected,
+                new,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+        }
     }
 }
 
@@ -599,7 +673,7 @@ struct TruncatedSkipList<T> {
     max_height: usize,
 }
 
-impl<T: Ord + Default> TruncatedSkipList<T> {
+impl<T: KeyBits + Default> TruncatedSkipList<T> {
     fn new(key_universe_size: usize) -> Self {
         let max_height = log_log_u(key_universe_size);
         let head_ptr = SkipTrieNode::alloc_sentinel(max_height);
@@ -634,7 +708,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // live skiplist nodes obtained during traversal. Nodes are not freed while
             // any thread holds the guard, so dereferencing is valid.
             unsafe {
-                let pred_next_0 = (*pred).get_next(0);
+                let pred_next_0 = SkipTrieNode::get_next(pred, 0);
                 if !MarkedPtr::new(pred_next_0).is_any_marked() && (*pred).height() >= level {
                     return pred;
                 }
@@ -657,11 +731,11 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         // are valid skiplist node pointers obtained during traversal within the guard.
         unsafe {
             let clean_next = MarkedPtr::new(next_raw).as_ptr();
-            if (*pred).cas_next(level, curr, clean_next).is_ok() {
+            if SkipTrieNode::cas_next(pred, level, curr, clean_next).is_ok() {
                 (pred, clean_next)
             } else {
                 let new_pred = self.recover_pred(level, preds);
-                let new_curr = MarkedPtr::new((*new_pred).get_next(level)).as_ptr();
+                let new_curr = MarkedPtr::new(SkipTrieNode::get_next(new_pred, level)).as_ptr();
                 (new_pred, new_curr)
             }
         }
@@ -698,7 +772,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             let (mut last_pred, start_level) = match hint {
                 Some(node)
                     if !node.is_null()
-                        && !(*node).is_logically_deleted()
+                        && !SkipTrieNode::is_logically_deleted(node)
                         && !(*node).is_sentinel()
                         && (*node).key().borrow() < key =>
                 {
@@ -723,7 +797,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                 {
                     let hint_pred = hint_preds[level];
                     if !hint_pred.is_null() {
-                        let hint_next = (*hint_pred).get_next(level);
+                        let hint_next = SkipTrieNode::get_next(hint_pred, level);
                         let is_marked = MarkedPtr::new(hint_next).is_any_marked();
                         let key_ok =
                             (*hint_pred).is_sentinel() || (*hint_pred).key().borrow() < key;
@@ -737,10 +811,10 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
 
                 // Load pred.next[level]. If any-marked, recover via higher-level preds.
                 let mut curr = {
-                    let pred_next = (*pred).get_next(level);
+                    let pred_next = SkipTrieNode::get_next(pred, level);
                     if MarkedPtr::new(pred_next).is_any_marked() {
                         pred = self.recover_pred(level, preds);
-                        MarkedPtr::new((*pred).get_next(level)).as_ptr()
+                        MarkedPtr::new(SkipTrieNode::get_next(pred, level)).as_ptr()
                     } else {
                         MarkedPtr::new(pred_next).as_ptr()
                     }
@@ -748,7 +822,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
 
                 // Horizontal traversal at this level
                 while !curr.is_null() {
-                    let succ_raw = (*curr).get_next(level);
+                    let succ_raw = SkipTrieNode::get_next(curr, level);
 
                     if MarkedPtr::new(succ_raw).is_any_marked() {
                         (pred, curr) = self.snip_marked_node(level, pred, curr, succ_raw, preds);
@@ -786,10 +860,10 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         // from preds[]). Caller must hold a pinned guard so traversed nodes are not reclaimed.
         unsafe {
             let mut pred = self.recover_pred(level, preds);
-            let mut curr = MarkedPtr::new((*pred).get_next(level)).as_ptr();
+            let mut curr = MarkedPtr::new(SkipTrieNode::get_next(pred, level)).as_ptr();
 
             while !curr.is_null() {
-                let succ_raw = (*curr).get_next(level);
+                let succ_raw = SkipTrieNode::get_next(curr, level);
 
                 if MarkedPtr::new(succ_raw).is_any_marked() {
                     (pred, curr) = self.snip_marked_node(level, pred, curr, succ_raw, preds);
@@ -834,7 +908,12 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         // flexible-array-member allocation, so its deallocator is `dealloc_node` — `Box`
         // cannot free it. Freed IMMEDIATELY on drop, never epoch-deferred: an
         // unpublished node is thread-private.
-        let new_ptr = SkipTrieNode::alloc_with_key(key, height);
+        let index_bits = if height == self.max_height {
+            key.to_bits()
+        } else {
+            0
+        };
+        let new_ptr = SkipTrieNode::alloc_with_key(key, height, index_bits);
         // SAFETY: `alloc_with_key` yields the sole owning pointer to a fresh,
         // unpublished node, and `dealloc_node` is its matching (FAM) deallocator.
         let mut guard =
@@ -868,19 +947,19 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                     // top-down, so there's a window where next[level] is already
                     // marked but next[0] isn't yet. CAS detects the mark.
                     if level > 0 {
-                        let old_next = (*new_ptr).get_next(level);
+                        let old_next = SkipTrieNode::get_next(new_ptr, level);
                         if MarkedPtr::new(old_next).is_any_marked() {
                             return Some((new_ptr, self.max_height + 1));
                         }
-                        if (*new_ptr).cas_next(level, old_next, curr).is_err() {
+                        if SkipTrieNode::cas_next(new_ptr, level, old_next, curr).is_err() {
                             // Marked between our load and CAS — stop raising
                             return Some((new_ptr, self.max_height + 1));
                         }
                     } else {
-                        (*new_ptr).set_next_relaxed(0, curr);
+                        SkipTrieNode::set_next_relaxed(new_ptr, 0, curr);
                     }
 
-                    if (*prev).cas_next(level, curr, new_ptr).is_ok() {
+                    if SkipTrieNode::cas_next(prev, level, curr, new_ptr).is_ok() {
                         // Published at level 0 (now reachable): relinquish the guard so
                         // it does not free the now-live node. Higher levels link an
                         // already-published node, so a panic there cannot leak it.
@@ -938,7 +1017,9 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // SAFETY: succs[0] was set by find_position_from to a non-null live skiplist
             // node. Null is excluded by the enclosing check. Node is guard-protected.
             unsafe {
-                if (*succs[0]).key().borrow() == key && !(*succs[0]).is_logically_deleted() {
+                if (*succs[0]).key().borrow() == key
+                    && !SkipTrieNode::is_logically_deleted(succs[0])
+                {
                     return Some((succs[0], valid_height));
                 }
             }
@@ -1021,7 +1102,9 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // SAFETY: succs[0] is non-null (checked above) and was set by find_position_from
             // to a live skiplist node. Node is guard-protected.
             unsafe {
-                if (*succs[0]).key().borrow() == key && !(*succs[0]).is_logically_deleted() {
+                if (*succs[0]).key().borrow() == key
+                    && !SkipTrieNode::is_logically_deleted(succs[0])
+                {
                     return Some(succs[0]);
                 }
             }
@@ -1086,7 +1169,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             }
 
             // Already being deleted or updated?
-            let next0 = (*curr).get_next(0);
+            let next0 = SkipTrieNode::get_next(curr, 0);
             if MarkedPtr::new(next0).is_any_marked() {
                 return None;
             }
@@ -1103,7 +1186,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // Mark next pointers from top level down to level 1
             for level in (1..=height).rev() {
                 loop {
-                    let next = (*curr).get_next(level);
+                    let next = SkipTrieNode::get_next(curr, level);
                     let next_marked = MarkedPtr::new(next);
 
                     if next_marked.is_any_marked() {
@@ -1111,7 +1194,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                     }
 
                     let marked = next_marked.with_mark(true);
-                    if (*curr).cas_next_weak(level, next, marked.as_raw()).is_ok() {
+                    if SkipTrieNode::cas_next_weak(curr, level, next, marked.as_raw()).is_ok() {
                         break;
                     }
                 }
@@ -1121,7 +1204,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // Check is_any_marked: both DELETE and UPDATE marks mean
             // another thread owns this node (first to mark level 0 wins).
             let we_own = loop {
-                let next = (*curr).get_next(0);
+                let next = SkipTrieNode::get_next(curr, 0);
                 let next_marked = MarkedPtr::new(next);
 
                 if next_marked.is_any_marked() {
@@ -1129,7 +1212,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                 }
 
                 let marked = next_marked.with_mark(true);
-                if (*curr).cas_next_weak(0, next, marked.as_raw()).is_ok() {
+                if SkipTrieNode::cas_next_weak(curr, 0, next, marked.as_raw()).is_ok() {
                     break true;
                 }
             };
@@ -1182,21 +1265,21 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         unsafe {
             loop {
                 // Check if new_node is being deleted/updated at level 0
-                let node_next_0 = (*new_node).get_next(0);
+                let node_next_0 = SkipTrieNode::get_next(new_node, 0);
                 if MarkedPtr::new(node_next_0).is_any_marked() {
                     return false;
                 }
 
                 // Check if pred itself is being deleted/updated (level 0 marked).
                 if *pred != head {
-                    let pred_next_0 = (*(*pred)).get_next(0);
+                    let pred_next_0 = SkipTrieNode::get_next(*pred, 0);
                     if MarkedPtr::new(pred_next_0).is_any_marked() {
                         *pred = self.recover_pred(level, preds);
                         continue;
                     }
                 }
 
-                let pred_next = (*(*pred)).get_next(level);
+                let pred_next = SkipTrieNode::get_next(*pred, level);
                 let pred_next_marked = MarkedPtr::new(pred_next);
                 let pred_next_ptr = pred_next_marked.as_ptr();
 
@@ -1212,7 +1295,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                     && (*pred_next_ptr).height() >= level
                     && (*pred_next_ptr).key().borrow() < node_key
                 {
-                    let next_0 = (*pred_next_ptr).get_next(0);
+                    let next_0 = SkipTrieNode::get_next(pred_next_ptr, 0);
                     if MarkedPtr::new(next_0).is_any_marked() {
                         continue;
                     }
@@ -1232,21 +1315,23 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                 // causing the node to be linked at this level but never cleaned up
                 // (zombie node → use-after-free when epoch reclamation frees it).
                 {
-                    let old_next = (*new_node).get_next(level);
+                    let old_next = SkipTrieNode::get_next(new_node, level);
                     if MarkedPtr::new(old_next).is_any_marked() {
                         return false;
                     }
-                    if (*new_node)
-                        .cas_next_weak(level, old_next, pred_next_ptr)
-                        .is_err()
-                    {
+                    // Use strong CAS (`cas_next`) rather than `cas_next_weak`:
+                    // this one-shot check has no retry loop, so a spurious
+                    // weak-CAS failure on LL/SC targets (ARM/AArch64) or Miri
+                    // would falsely assume a mark and abandon raising the
+                    // replacement's upper tower.
+                    if SkipTrieNode::cas_next(new_node, level, old_next, pred_next_ptr).is_err() {
                         // Marked between load and CAS
                         return false;
                     }
                 }
 
                 // CAS pred.next from pred_next_ptr to new_node
-                match (*(*pred)).cas_next(level, pred_next_ptr, new_node) {
+                match SkipTrieNode::cas_next(*pred, level, pred_next_ptr, new_node) {
                     Ok(_) => return true,
                     Err(_) => continue,
                 }
@@ -1277,7 +1362,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         // replacement targets) are guard-protected and not freed during this operation.
         unsafe {
             loop {
-                let pred_next = (*(*pred)).get_next(level);
+                let pred_next = SkipTrieNode::get_next(*pred, level);
                 let pred_next_marked = MarkedPtr::new(pred_next);
                 let pred_next_ptr = pred_next_marked.as_ptr();
 
@@ -1308,7 +1393,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                     let mut new_pred = pred_next_ptr;
                     if level == 0 {
                         loop {
-                            let new_pred_next = (*new_pred).get_next(0);
+                            let new_pred_next = SkipTrieNode::get_next(new_pred, 0);
                             let new_pred_next_marked = MarkedPtr::new(new_pred_next);
                             if !new_pred_next_marked.is_update_marked() {
                                 break;
@@ -1328,12 +1413,12 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
 
                 // Compute replacement
                 let replacement_ptr = replacement.unwrap_or_else(|| {
-                    let node_next = (*node).get_next(level);
+                    let node_next = SkipTrieNode::get_next(node, level);
                     MarkedPtr::unmask(node_next)
                 });
 
                 // Try to unlink: CAS pred.next from node to replacement
-                match (*(*pred)).cas_next(level, node, replacement_ptr) {
+                match SkipTrieNode::cas_next(*pred, level, node, replacement_ptr) {
                     Ok(_) => return,
                     Err(actual) => {
                         // Same rule as the loop top: a MARKED actual means pred died
@@ -1422,7 +1507,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // This early check avoids marking higher levels only to discover
             // at the CAS that someone else owns the node.
             {
-                let next0 = (*curr).get_next(0);
+                let next0 = SkipTrieNode::get_next(curr, 0);
                 if MarkedPtr::new(next0).is_any_marked() {
                     return None;
                 }
@@ -1441,7 +1526,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // Step 1: Unlink higher levels first (top-down)
             for level in (1..=height).rev() {
                 loop {
-                    let next = (*curr).get_next(level);
+                    let next = SkipTrieNode::get_next(curr, level);
                     let next_marked = MarkedPtr::new(next);
 
                     if next_marked.is_any_marked() {
@@ -1449,7 +1534,7 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                     }
 
                     let marked = next_marked.with_mark(true);
-                    if (*curr).cas_next_weak(level, next, marked.as_raw()).is_ok() {
+                    if SkipTrieNode::cas_next_weak(curr, level, next, marked.as_raw()).is_ok() {
                         break;
                     }
                 }
@@ -1464,10 +1549,11 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             // CAS curr.next[0]: succ → new_node|UPDATE_MARK
             // This single CAS atomically marks curr as being updated AND links
             // new_node after it, so the key is never absent from the list.
-            let new_node = SkipTrieNode::alloc_with_key(key, height);
+            // The replacement carries the same ordered key and tower height.
+            let new_node = SkipTrieNode::alloc_with_key(key, height, (*curr).index_bits);
 
             let we_own = loop {
-                let next = (*curr).get_next(0);
+                let next = SkipTrieNode::get_next(curr, 0);
                 let next_marked = MarkedPtr::new(next);
 
                 if next_marked.is_any_marked() {
@@ -1475,11 +1561,11 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
                 }
 
                 // Set new_node.next[0] = current successor (reload each retry)
-                (*new_node).set_next_relaxed(0, next);
+                SkipTrieNode::set_next_relaxed(new_node, 0, next);
 
                 // CAS: curr.next[0]: succ → new_node|UPDATE_MARK
                 let marked_new = MarkedPtr::new(new_node).with_update_mark(true);
-                if (*curr).cas_next_weak(0, next, marked_new.as_raw()).is_ok() {
+                if SkipTrieNode::cas_next_weak(curr, 0, next, marked_new.as_raw()).is_ok() {
                     break true;
                 }
             };
@@ -1532,10 +1618,10 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
         // any thread holds a guard).
         unsafe {
             let head = self.head.load(Ordering::Acquire);
-            let mut curr = (*head).get_next(0);
+            let mut curr = SkipTrieNode::get_next(head, 0);
 
             while !curr.is_null() {
-                let next = (*curr).get_next(0);
+                let next = SkipTrieNode::get_next(curr, 0);
                 let next_marked = MarkedPtr::new(next);
 
                 if next_marked.is_update_marked() && !next_marked.is_delete_marked() {
@@ -1583,10 +1669,10 @@ impl<T: Ord + Default> TruncatedSkipList<T> {
             } else {
                 Some((*node).key())
             };
-            let mut curr = MarkedPtr::unmask((*node).get_next(0));
+            let mut curr = MarkedPtr::unmask(SkipTrieNode::get_next(node, 0));
 
             while !curr.is_null() {
-                let next_marked = MarkedPtr::new((*curr).get_next(0));
+                let next_marked = MarkedPtr::new(SkipTrieNode::get_next(curr, 0));
 
                 if !next_marked.is_any_marked() && node_key.is_none_or(|k| (*curr).key() != k) {
                     return Some(curr);
@@ -1644,8 +1730,7 @@ impl<T: KeyBits> XFastTrie<T> {
     /// For positive keys in `[0, u)`, `to_bits()` gives `[offset, offset+u)` and
     /// the bottom `ceil_log2(u)` bits exactly equal the key values, preserving order.
     #[inline]
-    fn key_to_bits<Q: KeyBits>(&self, key: &Q) -> u64 {
-        let bits = key.to_bits();
+    fn prefix_bits(&self, bits: u64) -> u64 {
         if self.key_bits >= 64 {
             bits
         } else {
@@ -1690,7 +1775,7 @@ impl<T: KeyBits> XFastTrie<T> {
         T: Borrow<Q>,
         Q: KeyBits + Ord,
     {
-        let bits = self.key_to_bits(key);
+        let bits = self.prefix_bits(key.to_bits());
         let key_bits = self.key_bits;
         let mut best_node: *mut SkipTrieNode<T> = ptr::null_mut();
         let mut start = 0;
@@ -1784,8 +1869,8 @@ impl<T: KeyBits> XFastTrie<T> {
                 let neighbor_key = (1u64 << start) | neighbor_prefix;
                 if let Some(slot) = self.prefix_table.find(neighbor_key) {
                     // Both pointers are guaranteed < key; pick the max (closest)
-                    for d in 0..2 {
-                        let candidate = slot.pointers[d].load(Ordering::Acquire);
+                    for ptr in &slot.pointers {
+                        let candidate = ptr.load(Ordering::Acquire);
                         // SAFETY: `candidate` is checked non-null before deref. Loaded via
                         // Acquire from PrefixTable, pointing to a live top-level skiplist
                         // node. `best_node` is either null or a previously validated pointer.
@@ -1824,14 +1909,14 @@ impl<T: KeyBits> XFastTrie<T> {
         // Its key and next pointers are valid to read. The node is guard-protected and
         // will not be freed while this operation is in progress.
         unsafe {
-            let bits = self.key_to_bits((*node).key());
+            let bits = self.prefix_bits((*node).index_bits);
             let key_bits = self.key_bits;
 
             for i in (0..=key_bits).rev() {
                 // Must check ANY mark (DELETE or UPDATE), not just DELETE.
                 // An UPDATE-marked node will be defer_destroy'd — its pointer
                 // must not linger in PrefixTable past its epoch lifetime.
-                let next0 = (*node).get_next(0);
+                let next0 = SkipTrieNode::get_next(node, 0);
                 if MarkedPtr::new(next0).is_any_marked() {
                     // Clean up entries written in higher-level iterations
                     self.remove_node(node);
@@ -1873,7 +1958,7 @@ impl<T: KeyBits> XFastTrie<T> {
 
             // TOCTOU guard: the node could have been marked after the last
             // in-loop check but before we returned. Clean up if so.
-            let next0 = (*node).get_next(0);
+            let next0 = SkipTrieNode::get_next(node, 0);
             if MarkedPtr::new(next0).is_any_marked() {
                 self.remove_node(node);
             }
@@ -1890,7 +1975,7 @@ impl<T: KeyBits> XFastTrie<T> {
         // Its key field is immutable and safe to read on marked nodes. The node remains
         // valid until memory reclamation frees it after all guards are dropped.
         unsafe {
-            let bits = self.key_to_bits((*node).key());
+            let bits = self.prefix_bits((*node).index_bits);
             let key_bits = self.key_bits;
 
             for i in 0..=key_bits {
@@ -1929,13 +2014,16 @@ pub struct SkipTrie<T, G: Guard> {
     key_universe_size: usize,
 }
 
-impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
+impl<T: Eq + Ord + KeyBits + Clone + Default, G: Reclaims<T>> SkipTrie<T, G> {
     /// Create a new SkipTrie with the default key universe size (2^30).
     ///
     /// Uses truncated skiplist height (log log u ≈ 4-5 levels) with the
     /// x-fast trie providing O(log log u) starting positions for every
     /// operation (Oshman & Shavit, PODC 2013).
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    where
+        G: Default,
+    {
         Self::with_universe_size(MAX_U)
     }
 
@@ -1947,16 +2035,36 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
     /// **Trade-off:** Each top-level node (1/2^height chance) requires ~key_bits
     /// hash table operations for trie maintenance. With truncated height this is
     /// a small constant cost per operation.
-    pub fn with_universe_size(key_universe_size: usize) -> Self {
+    pub fn with_universe_size(key_universe_size: usize) -> Self
+    where
+        G: Default,
+    {
+        Self::with_universe_size_and_guard(key_universe_size, G::default())
+    }
+
+    /// Create a new SkipTrie using `guard` for memory reclamation.
+    ///
+    /// Use this when the guard carries per-instance context (e.g. a
+    /// domain-aware guard bound to a specific reclamation domain); every pin,
+    /// deferral, and guarded reference of this trie goes through it.
+    pub fn with_guard(guard: G) -> Self {
+        Self::with_universe_size_and_guard(MAX_U, guard)
+    }
+
+    /// Create a new SkipTrie with specified key universe size and guard.
+    /// See [`SkipTrie::with_universe_size`] and [`SkipTrie::with_guard`].
+    pub fn with_universe_size_and_guard(key_universe_size: usize, guard: G) -> Self {
         SkipTrie {
             skiplist: TruncatedSkipList::new(key_universe_size),
             x_fast_trie: XFastTrie::new(key_universe_size),
-            guard: G::default(),
+            guard,
             count: AtomicUsize::new(0),
             key_universe_size,
         }
     }
+}
 
+impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
     /// Get the key universe size.
     pub fn universe_size(&self) -> usize {
         self.key_universe_size
@@ -1975,7 +2083,7 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
     /// Returns a guarded reference to the predecessor key. The reference
     /// owns a guard internally, keeping the node alive until dropped.
     pub fn predecessor(&self, key: &T) -> Option<G::GuardedRef<'_, T>> {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         let hint = self.x_fast_trie.find_lowest_ancestor(key);
 
         if let Some(node) = self.skiplist.find_predecessor(key, hint) {
@@ -1983,8 +2091,8 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
             // non-null pointer to a live skiplist node. The guard `_guard` keeps
             // the node alive for the duration of this scope.
             unsafe {
-                if !(*node).is_logically_deleted() {
-                    return Some(G::make_ref((*node).key()));
+                if !SkipTrieNode::is_logically_deleted(node) {
+                    return Some(self.guard.make_ref((*node).key()));
                 }
             }
         }
@@ -1997,7 +2105,7 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
     /// Returns a guarded reference to the predecessor key. The reference
     /// owns a guard internally, keeping the node alive until dropped.
     pub fn strict_predecessor(&self, key: &T) -> Option<G::GuardedRef<'_, T>> {
-        let _guard = G::pin();
+        let _guard = self.guard.pin();
         let hint = self.x_fast_trie.find_lowest_ancestor(key);
 
         if let Some(node) = self.skiplist.find_strict_predecessor(key, hint) {
@@ -2005,8 +2113,8 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
             // a valid non-null pointer to a live skiplist node. The guard `_guard`
             // keeps the node alive for the duration of this scope.
             unsafe {
-                if !(*node).is_logically_deleted() {
-                    return Some(G::make_ref((*node).key()));
+                if !SkipTrieNode::is_logically_deleted(node) {
+                    return Some(self.guard.make_ref((*node).key()));
                 }
             }
         }
@@ -2043,7 +2151,7 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SkipTrie<T, G> {
     }
 }
 
-impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> Default for SkipTrie<T, G> {
+impl<T: Eq + Ord + KeyBits + Clone + Default, G: Reclaims<T> + Default> Default for SkipTrie<T, G> {
     fn default() -> Self {
         Self::new()
     }
@@ -2116,6 +2224,14 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SortedCollectionInternal
             self.x_fast_trie.remove_node(node);
         }
 
+        // SAFETY: the node is unlinked from every skip-list level and removed
+        // from the x-fast index. This backend owns its one retirement call;
+        // the caller's pin keeps the returned position readable.
+        unsafe {
+            self.guard
+                .defer_destroy(node, <Self::Node as CollectionNode<T>>::dealloc_ptr);
+        }
+
         Some(SkipTriePosition::new(out_preds, node, valid_height))
     }
 
@@ -2140,7 +2256,7 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SortedCollectionInternal
             // SAFETY: `node` was returned by find_predecessor_from, guaranteeing a valid
             // non-null pointer to a live skiplist node protected by memory reclamation.
             unsafe {
-                if *(*node).key() == *key && !(*node).is_logically_deleted() {
+                if *(*node).key() == *key && !SkipTrieNode::is_logically_deleted(node) {
                     Some(SkipTriePosition::new(out_preds, node, valid_height))
                 } else {
                     None
@@ -2157,7 +2273,7 @@ impl<T: Eq + Ord + KeyBits + Clone + Default, G: Guard> SortedCollectionInternal
             // SAFETY: `node` was returned by find_strict_predecessor_from, guaranteeing a
             // valid non-null pointer to a live skiplist node protected by memory reclamation.
             unsafe {
-                if !(*node).is_logically_deleted() {
+                if !SkipTrieNode::is_logically_deleted(node) {
                     Some(SkipTriePosition::new(out_preds, node, valid_height))
                 } else {
                     None
@@ -2250,10 +2366,10 @@ impl<T, G: Guard> Drop for SkipTrie<T, G> {
                 // Follow level-0 chain, stripping all marks (DELETE + UPDATE).
                 // Both old (UPDATE-marked) and new (replacement) nodes are in
                 // the chain, so both get visited and freed.
-                let mut curr = MarkedPtr::new((*head).get_next(0)).as_ptr();
+                let mut curr = MarkedPtr::new(SkipTrieNode::get_next(head, 0)).as_ptr();
 
                 while !curr.is_null() {
-                    let next_raw = (*curr).get_next(0);
+                    let next_raw = SkipTrieNode::get_next(curr, 0);
                     let next_marked = MarkedPtr::new(next_raw);
 
                     // INVARIANT CHECK: no DELETE-marked nodes should remain
@@ -2298,12 +2414,6 @@ impl<K: Eq, V> MapNode<K, V> for SkipTrieNode<Pair<K, V>> {
     fn value(&self) -> Option<&V> {
         Some(&CollectionNode::key(self).value)
     }
-
-    unsafe fn dealloc_ptr(ptr: *mut Self) {
-        // SAFETY: Caller guarantees `ptr` is a valid node allocated via `alloc_with_key`
-        // and is no longer referenced.
-        unsafe { Self::dealloc_node(ptr) }
-    }
 }
 
 /// Note: `V: Default` is required because `SkipTrie`'s sentinel node uses `T::default()`
@@ -2317,11 +2427,11 @@ where
     type Guard = G;
     type Node = SkipTrieNode<Pair<K, V>>;
 
-    fn guard(&self) -> &Self::Guard {
+    fn guard(&self) -> &G {
         &self.guard
     }
 
-    fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
+    unsafe fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
         let hint = self.x_fast_trie.find_lowest_ancestor(&key);
         let node = self.skiplist.insert(Pair::new(key, value), hint)?;
 
@@ -2334,7 +2444,7 @@ where
         Some(node)
     }
 
-    fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
         let hint = self.x_fast_trie.find_lowest_ancestor(key);
         let node = self.skiplist.delete(key, hint)?;
 
@@ -2346,25 +2456,35 @@ where
             self.x_fast_trie.remove_node(node);
         }
 
+        // SAFETY: the node is unlinked from every skip-list level and removed
+        // from the x-fast index. The map backend owns retirement; the caller
+        // only reads the returned node while pinned.
+        unsafe {
+            self.guard.defer_destroy(
+                node,
+                <Self::Node as CollectionNode<Pair<K, V>>>::dealloc_ptr,
+            );
+        }
+
         Some(node)
     }
 
-    fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
         let hint = self.x_fast_trie.find_lowest_ancestor(key);
         self.skiplist.find_node_internal(key, hint)
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
+    unsafe fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
     where
         F: FnOnce(&K, &V) -> R,
     {
         if node.is_null() {
             return None;
         }
-        // SAFETY: `node` is non-null (checked above). Caller guarantees it was returned
-        // by insert_internal/find_internal, so it points to a valid, guard-protected node.
-        // Caller must hold a pinned epoch guard for the duration of this call.
+        // SAFETY: `node` is non-null (checked above). The caller guarantees it came
+        // from this collection through insert, find, or remove and is used under the
+        // same continuous pin that produced the pointer, so the pointed-to key/value
+        // remains readable.
         unsafe {
             if (*node).is_sentinel() {
                 return None;
@@ -2374,7 +2494,7 @@ where
         }
     }
 
-    fn update_internal(&self, key: K, value: V) -> bool {
+    unsafe fn update_internal(&self, key: K, value: V) -> bool {
         // Delegates to the node-replacement update_internal with Q = Pair<K,V> (not
         // Q = K like insert/remove/find). Correct because Pair<K,V>::to_bits()
         // delegates to K::to_bits(), producing identical bit encodings for the
@@ -2386,7 +2506,7 @@ where
         }
     }
 
-    fn len_internal(&self) -> usize {
+    unsafe fn len_internal(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
 }
@@ -2396,6 +2516,40 @@ where
     K: Eq + Ord + KeyBits + Clone + Default,
     V: Clone + Default,
 {
+    fn contains(&self, key: &K) -> bool {
+        facade::contains::<Self, K, V>(self, key)
+    }
+
+    fn insert(&self, key: K, value: V) -> bool {
+        facade::insert::<Self, K, V>(self, key, value)
+    }
+
+    fn find_and_apply<F, R>(&self, key: &K, f: F) -> Option<R>
+    where
+        F: FnOnce(&K, &V) -> R,
+    {
+        facade::find_and_apply::<Self, K, V, F, R>(self, key, f)
+    }
+
+    fn remove(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        let _guard = self.guard.pin();
+        // SAFETY: guard pinned above. `remove_internal` owns retirement and the
+        // returned node remains valid under this pin.
+        let node = unsafe { MapCollectionInternal::remove_internal(self, key) }?;
+        // SAFETY: `node` came from this collection and remains guard-protected.
+        unsafe { MapCollectionInternal::apply_on_internal(self, node, |_, value| value.clone()) }
+    }
+
+    fn update(&self, key: K, value: V) -> bool {
+        facade::update::<Self, K, V>(self, key, value)
+    }
+
+    fn len(&self) -> usize {
+        facade::len::<Self, K, V>(self)
+    }
 }
 
 // =============================================================================
@@ -2612,6 +2766,57 @@ mod tests {
     }
 
     type TestSkipTrie = SkipTrie<i32, DeferredGuard>;
+
+    #[test]
+    fn prefix_cleanup_uses_the_published_encoding() {
+        use std::cell::Cell;
+
+        thread_local! { static OFFSET: Cell<u64> = const { Cell::new(0) }; }
+        #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+        struct Key(u32);
+        impl KeyBits for Key {
+            const BIT_WIDTH: usize = 64;
+            fn to_bits(&self) -> u64 {
+                u64::from(self.0) + OFFSET.get()
+            }
+        }
+
+        fastrand::seed(42);
+        let map = SkipTrie::<Pair<Key, u32>, DeferredGuard>::with_universe_size(256);
+        let index_has_nodes = || {
+            map.x_fast_trie.prefix_table.slots.iter().any(|slot| {
+                slot.pointers
+                    .iter()
+                    .any(|p| !p.load(Ordering::Acquire).is_null())
+            })
+        };
+        for k in 0..64 {
+            assert!(MapCollection::insert(&map, Key(k), k));
+        }
+        assert!(index_has_nodes());
+        OFFSET.set(64);
+        for k in 0..64 {
+            assert!(MapCollection::update(&map, Key(k), k + 1));
+        }
+        OFFSET.set(128);
+        for k in 0..64 {
+            assert_eq!(MapCollection::remove(&map, &Key(k)), Some(k + 1));
+        }
+        // Inspect only the slots. DeferredGuard retains retired allocations.
+        assert!(!index_has_nodes());
+    }
+
+    #[test]
+    fn sentinel_default_panic_propagates_without_leaking() {
+        struct Panics;
+        impl Default for Panics {
+            fn default() -> Self {
+                panic!("sentinel default");
+            }
+        }
+        // LeakSanitizer checks the allocation on this unwind path.
+        assert!(std::panic::catch_unwind(|| SkipTrieNode::<Panics>::alloc_sentinel(2)).is_err());
+    }
 
     #[test]
     fn test_prefix_table_capacity_sizing() {
@@ -3108,7 +3313,7 @@ mod tests {
     }
 
     // =========================================================================
-    // FAM primitive tests (alloc, dealloc, height_flags packing, pointer_at)
+    // FAM primitive tests (alloc, dealloc, height_flags packing, tower_slot)
     // =========================================================================
 
     #[test]
@@ -3118,7 +3323,7 @@ mod tests {
         for height in [0, 1, 5, 20, 127] {
             unsafe {
                 // Data node: sentinel flag must be clear
-                let data = SkipTrieNode::alloc_with_key(42i32, height);
+                let data = SkipTrieNode::alloc_with_key(42i32, height, 0);
                 assert_eq!((*data).height(), height, "data node height={height}");
                 assert!(!(*data).is_sentinel(), "data node must not be sentinel");
                 assert_eq!(*(*data).key(), 42, "data node key");
@@ -3135,14 +3340,14 @@ mod tests {
     }
 
     #[test]
-    fn test_pointer_at_initialized_null() {
+    fn test_tower_slot_initialized_null() {
         // All next pointers must be null after allocation.
         for height in [0, 3, 20] {
             unsafe {
-                let node = SkipTrieNode::alloc_with_key(99i32, height);
+                let node = SkipTrieNode::alloc_with_key(99i32, height, 0);
                 for level in 0..=height {
                     assert!(
-                        (*node).get_next(level).is_null(),
+                        SkipTrieNode::get_next(node, level).is_null(),
                         "level {level} should be null after alloc (height={height})"
                     );
                 }
@@ -3155,14 +3360,14 @@ mod tests {
     fn test_pointer_write_read_roundtrip() {
         // Verify set_next_relaxed/get_next round-trip through the FAM pointer array.
         unsafe {
-            let a = SkipTrieNode::alloc_with_key(1i32, 3);
-            let b = SkipTrieNode::alloc_with_key(2i32, 0);
+            let a = SkipTrieNode::alloc_with_key(1i32, 3, 0);
+            let b = SkipTrieNode::alloc_with_key(2i32, 0, 0);
 
             // Link b at each level of a, then read back.
             for level in 0..=3 {
-                (*a).set_next_relaxed(level, b);
+                SkipTrieNode::set_next_relaxed(a, level, b);
                 assert_eq!(
-                    (*a).get_next(level),
+                    SkipTrieNode::get_next(a, level),
                     b,
                     "level {level}: get_next should return the pointer set by set_next_relaxed"
                 );
@@ -3183,7 +3388,7 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
 
         unsafe {
-            let node = SkipTrieNode::alloc_with_key(arc, 3);
+            let node = SkipTrieNode::alloc_with_key(arc, 3, 0);
             // Arc moved into node — strong count still 1
             assert_eq!(weak.strong_count(), 1);
 
@@ -3261,5 +3466,297 @@ mod tests {
         assert!(Pair::new(i64::MIN, "").to_bits() < Pair::new(i64::MIN + 1, "").to_bits());
         assert!(Pair::new(i64::MAX - 1, "").to_bits() < Pair::new(i64::MAX, "").to_bits());
         assert!(Pair::new(-1i64, "").to_bits() < Pair::new(0i64, "").to_bits());
+    }
+
+    #[repr(align(64))]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+    struct Aligned64(u64);
+
+    #[test]
+    fn test_over_aligned_skip_trie_node_tower_does_not_overlap_header() {
+        // Regression test for w-f4f8099148f4: for over-aligned `T` (e.g.
+        // `Pair<u64, u128>` or `Pair<u64, Aligned64>`), a `[AtomicPtr; 0]`
+        // field inside `#[repr(C)] SkipTrieNode<T>` sits inside the struct's
+        // trailing padding, causing `&SkipTrieNode<T>` to overlap concurrently
+        // CAS'd atomic tower slots. Verify the tower starts strictly at
+        // `size_of::<SkipTrieNode<T>>()` for both data and sentinel nodes and
+        // stays disjoint from a live `&SkipTrieNode<T>` during tower mutations.
+        use crate::data_structures::pair::Pair;
+
+        // Confirm `Pair<u64, Aligned64>` genuinely has trailing padding after
+        // `index_bits` that the old zero-sized flexible-array field would have
+        // overlapped.
+        assert!(
+            std::mem::offset_of!(SkipTrieNode<Pair<u64, Aligned64>>, index_bits)
+                + std::mem::size_of::<u64>()
+                < std::mem::size_of::<SkipTrieNode<Pair<u64, Aligned64>>>(),
+            "test precondition: SkipTrieNode<Pair<u64, Aligned64>> must have trailing padding"
+        );
+
+        fn check_layout<T: Clone + Default + std::fmt::Debug>(
+            sample: T,
+            eq_full: impl Fn(&T, &T) -> bool,
+        ) {
+            let node_size = std::mem::size_of::<SkipTrieNode<T>>();
+            let node_align = std::mem::align_of::<SkipTrieNode<T>>();
+            let ptr_align = std::mem::align_of::<AtomicPtr<SkipTrieNode<T>>>();
+            let ptr_size = std::mem::size_of::<AtomicPtr<SkipTrieNode<T>>>();
+
+            assert!(node_align >= ptr_align);
+            assert!(
+                node_align >= 4,
+                "MarkedPtr requires at least 4-byte alignment"
+            );
+            assert_eq!(node_size % ptr_align, 0);
+
+            for height in 0..=127usize {
+                let (layout, tower_offset) = SkipTrieNode::<T>::layout_and_tower_offset(height);
+                assert_eq!(tower_offset, node_size);
+                assert_eq!(layout.align(), node_align);
+                assert!(tower_offset + (height + 1) * ptr_size <= layout.size());
+            }
+
+            let target = SkipTrieNode::alloc_with_key(T::default(), 0, 0);
+            let data = SkipTrieNode::alloc_with_key(sample.clone(), 4, 0x1234_5678);
+            let sentinel = SkipTrieNode::<T>::alloc_sentinel(4);
+
+            // SAFETY: `target`, `data`, and `sentinel` were just allocated above
+            // with heights 0, 4, and 4 respectively, and are freed before return.
+            unsafe {
+                for (node, expected_sentinel, expected_bits, expected_key) in [
+                    (data, false, 0x1234_5678u64, sample),
+                    (sentinel, true, 0u64, T::default()),
+                ] {
+                    let slot0 = SkipTrieNode::tower_slot(node, 0) as usize;
+                    let slot4 = SkipTrieNode::tower_slot(node, 4) as usize;
+                    assert_eq!(
+                        slot0,
+                        (node as usize) + node_size,
+                        "slot 0 must start at size_of::<SkipTrieNode<T>>(), outside header padding"
+                    );
+                    assert_eq!(slot4, slot0 + 4 * ptr_size);
+                    assert_eq!((node as usize) & 0b11, 0);
+
+                    for level in 0..=4 {
+                        assert!(SkipTrieNode::get_next(node, level).is_null());
+                    }
+
+                    // Keep a live `&SkipTrieNode<T>` across atomic tower writes
+                    // via the original raw pointer. Under the old layout, tower
+                    // slots overlapped trailing padding covered by `header_ref`.
+                    let header_ref: &SkipTrieNode<T> = &*node;
+                    SkipTrieNode::set_next_relaxed(node, 0, target);
+                    assert_eq!(SkipTrieNode::get_next(node, 0), target);
+                    assert_eq!(
+                        SkipTrieNode::cas_next(node, 4, ptr::null_mut(), target),
+                        Ok(ptr::null_mut())
+                    );
+                    assert_eq!(SkipTrieNode::get_next(node, 4), target);
+
+                    // Header fields (including full key/value payload, not just
+                    // key-only `Pair::eq`) read through the retained
+                    // `&SkipTrieNode<T>` must remain intact after tower mutations.
+                    assert_eq!(header_ref.height(), 4);
+                    assert_eq!(header_ref.is_sentinel(), expected_sentinel);
+                    assert_eq!(header_ref.index_bits, expected_bits);
+                    assert!(
+                        eq_full(header_ref.key(), &expected_key),
+                        "header payload changed after tower mutations: got {:?}, expected {:?}",
+                        header_ref.key(),
+                        expected_key
+                    );
+                }
+
+                SkipTrieNode::dealloc_node(sentinel);
+                SkipTrieNode::dealloc_node(data);
+                SkipTrieNode::dealloc_node(target);
+            }
+        }
+
+        check_layout((), |a, b| a == b);
+        check_layout(1u8, |a, b| a == b);
+        check_layout(1i32, |a, b| a == b);
+        check_layout(1u64, |a, b| a == b);
+        check_layout(1u128, |a, b| a == b);
+        check_layout(Pair::new(1u64, 2u128), |a, b| {
+            a.key == b.key && a.value == b.value
+        });
+        check_layout(Aligned64(1), |a, b| a == b);
+        check_layout(Pair::new(1u64, Aligned64(2)), |a, b| {
+            a.key == b.key && a.value == b.value
+        });
+    }
+
+    #[test]
+    fn test_over_aligned_skip_trie_retained_borrow_during_concurrent_mutation() {
+        // Functional concurrency test for over-aligned payloads (`Pair<u64, Aligned64>`
+        // and `Pair<u64, u128>`): verifies retained guarded key borrows, a pending
+        // iterator stepping across a concurrently DELETE-marked tower, and
+        // multi-threaded updates/lookups. (Deterministic header/tower non-overlap
+        // and `&SkipTrieNode<T>` aliasing checks live in
+        // `test_over_aligned_skip_trie_node_tower_does_not_overlap_header`.)
+        use crate::data_structures::pair::Pair;
+        use std::sync::Barrier;
+
+        let trie =
+            Arc::new(SkipTrie::<Pair<u64, Aligned64>, DeferredGuard>::with_universe_size(1024));
+        assert!(MapCollection::insert(&*trie, 10, Aligned64(100)));
+        assert!(MapCollection::insert(&*trie, 30, Aligned64(300)));
+
+        // Phase 1: Acquire and validate a guarded reference to key 10 before
+        // spawning the writer so setup failures cannot leave a blocked writer
+        // thread behind. Then spawn the writer to insert successor 20 and update
+        // key 10 (mutating node 10's tower links with CAS + UPDATE_MARK) and
+        // join it while `held` remains live.
+        {
+            let held = trie
+                .predecessor(&Pair::new(10, Aligned64(0)))
+                .expect("key 10 must be found");
+            assert_eq!((held.key, held.value), (10, Aligned64(100)));
+
+            let writer_trie = Arc::clone(&trie);
+            let writer = thread::spawn(move || {
+                assert!(MapCollection::insert(&*writer_trie, 20, Aligned64(200)));
+                assert!(MapCollection::update(&*writer_trie, 10, Aligned64(101)));
+            });
+            writer.join().unwrap();
+
+            // Retained borrow must still read the original immutable payload.
+            assert_eq!((held.key, held.value), (10, Aligned64(100)));
+        }
+
+        assert_eq!(
+            MapCollection::find_and_apply(&*trie, &10, |_, v| *v),
+            Some(Aligned64(101))
+        );
+        assert_eq!(
+            MapCollection::find_and_apply(&*trie, &20, |_, v| *v),
+            Some(Aligned64(200))
+        );
+        assert_eq!(
+            MapCollection::find_and_apply(&*trie, &30, |_, v| *v),
+            Some(Aligned64(300))
+        );
+        let after_p1: Vec<(u64, u64)> = trie.iter().map(|p| (p.key, p.value.0)).collect();
+        assert_eq!(after_p1, vec![(10, 101), (20, 200), (30, 300)]);
+
+        // Phase 2: Acquire an iterator pending on key 10 (without calling
+        // `next()` yet, since `next()` advances `current_node` before returning)
+        // and an independently held guarded reference before spawning the writer.
+        // The writer deletes key 10 (DELETE_MARK + unlink) and inserts key 25;
+        // draining `cursor` afterward reads key 10's marked tower slot and
+        // continues seamlessly to 20, 25, and 30.
+        let cursor = trie.iter();
+        {
+            let held = trie
+                .predecessor(&Pair::new(10, Aligned64(0)))
+                .expect("key 10 must be found before deletion");
+            assert_eq!((held.key, held.value), (10, Aligned64(101)));
+
+            let writer_trie = Arc::clone(&trie);
+            let writer = thread::spawn(move || {
+                assert_eq!(
+                    MapCollection::remove(&*writer_trie, &10),
+                    Some(Aligned64(101))
+                );
+                assert!(MapCollection::insert(&*writer_trie, 25, Aligned64(250)));
+            });
+            writer.join().unwrap();
+
+            assert_eq!((held.key, held.value), (10, Aligned64(101)));
+        }
+
+        let scanned: Vec<(u64, u64)> = cursor.map(|p| (p.key, p.value.0)).collect();
+        assert_eq!(scanned, vec![(10, 101), (20, 200), (25, 250), (30, 300)]);
+        assert_eq!(MapCollection::find_and_apply(&*trie, &10, |_, v| *v), None);
+        let after_p2: Vec<(u64, u64)> = trie.iter().map(|p| (p.key, p.value.0)).collect();
+        assert_eq!(after_p2, vec![(20, 200), (25, 250), (30, 300)]);
+
+        // Phase 3: Concurrent updates + verified reads on over-aligned u128 and
+        // align(64) map values (asserting every lookup finds its key and reads a
+        // valid payload written for that key).
+        #[cfg(miri)]
+        const KEYS: u64 = 8;
+        #[cfg(not(miri))]
+        const KEYS: u64 = 32;
+        #[cfg(miri)]
+        const ROUNDS: u64 = 10;
+        #[cfg(not(miri))]
+        const ROUNDS: u64 = 80;
+
+        let map_u128 =
+            Arc::new(SkipTrie::<Pair<u64, u128>, DeferredGuard>::with_universe_size(1024));
+        let map_a64 =
+            Arc::new(SkipTrie::<Pair<u64, Aligned64>, DeferredGuard>::with_universe_size(1024));
+        for k in 0..KEYS {
+            let tag_u128 = (k as u128) << 64;
+            let tag_a64 = Aligned64(k << 32);
+            assert!(MapCollection::insert(&*map_u128, k, tag_u128));
+            assert!(MapCollection::insert(&*map_a64, k, tag_a64));
+        }
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for tid in 0..4u64 {
+            let m128 = Arc::clone(&map_u128);
+            let m64 = Arc::clone(&map_a64);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                if tid < 2 {
+                    for r in 1..=ROUNDS {
+                        for k in (tid..KEYS).step_by(2) {
+                            let v128 = ((k as u128) << 64) | r as u128;
+                            assert!(
+                                MapCollection::update(&*m128, k, v128),
+                                "disjoint-key u128 update must succeed for key {k} round {r}"
+                            );
+                            let v64 = Aligned64((k << 32) | r);
+                            assert!(
+                                MapCollection::update(&*m64, k, v64),
+                                "disjoint-key align(64) update must succeed for key {k} round {r}"
+                            );
+                        }
+                    }
+                } else {
+                    for _ in 0..ROUNDS {
+                        for k in 0..KEYS {
+                            let v128 = MapCollection::find_and_apply(&*m128, &k, |_, v| *v)
+                                .expect("key must remain visible during concurrent updates");
+                            assert_eq!((v128 >> 64) as u64, k);
+                            assert!((v128 & u64::MAX as u128) <= ROUNDS as u128);
+
+                            let v64 = MapCollection::find_and_apply(&*m64, &k, |_, v| *v)
+                                .expect("key must remain visible during concurrent updates");
+                            assert_eq!(v64.0 >> 32, k);
+                            assert!((v64.0 & 0xffff_ffff) <= ROUNDS);
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(MapCollection::len(&*map_u128), KEYS as usize);
+        assert_eq!(MapCollection::len(&*map_a64), KEYS as usize);
+        for k in 0..KEYS {
+            assert_eq!(
+                MapCollection::find_and_apply(&*map_u128, &k, |_, v| *v),
+                Some(((k as u128) << 64) | ROUNDS as u128),
+                "map_u128 final value mismatch for key {k}"
+            );
+            assert_eq!(
+                MapCollection::find_and_apply(&*map_a64, &k, |_, v| *v),
+                Some(Aligned64((k << 32) | ROUNDS)),
+                "map_a64 final value mismatch for key {k}"
+            );
+        }
+        let keys_u128: Vec<u64> = map_u128.iter().map(|p| p.key).collect();
+        let keys_a64: Vec<u64> = map_a64.iter().map(|p| p.key).collect();
+        let expected: Vec<u64> = (0..KEYS).collect();
+        assert_eq!(keys_u128, expected);
+        assert_eq!(keys_a64, expected);
     }
 }

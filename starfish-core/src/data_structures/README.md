@@ -1,6 +1,11 @@
 # Data Structures Hierarchy
 
-This document describes the architecture and hierarchy of the concurrent data structures in this crate.
+- `data_structures::sequential` provides the [Treap](sequential/treap.rs).
+  It owns its nodes directly and takes `&mut self` for writes.
+- The [proposed cooperative collections](../../docs/cooperative-collections.md)
+  would let tasks on one reactor keep protected reads across suspension.
+- `data_structures::concurrent` provides shared collections and the MPSC queue.
+  The following sections describe the existing guard-backed lists, maps and tries.
 
 ## Overview
 
@@ -68,10 +73,20 @@ Both sorted collections and hash maps follow the same pattern:
 
 1. **Users parameterize collections with a Guard type** (e.g. `EpochGuard`) - no raw pointers exposed
 2. **Guard implementations** convert unsafe internal operations to safe APIs
-3. **CollectionRef** bundles epoch guards with references to prevent use-after-free
+3. **GuardedRef** values own their reclamation guards, preventing use-after-free even when an
+   item outlives the iterator that yielded it
 4. **Two guard options**:
    - `EpochGuard` (starfish-crossbeam) - production use with epoch-based reclamation
    - `DeferredGuard` - testing only, defers cleanup until guard drops
+
+The segmented MPSC queue is deliberately separate from this guard-parameterized
+collection hierarchy. It has one non-cloneable consumer and reclaims drained
+blocks after an internal producer-quiescence observation, so it needs no
+external `Guard` implementation. Producer-side coordination is lock-free. The
+reservation-FIFO consumer's nonblocking `try_pop_published` returns `None` only as
+"no published head," without mislabeling an unpublished head as empty, while
+conventional `pop` waits rather than consuming a later slot. Allocation and
+reclamation remain outside the queue's producer-side progress guarantee.
 
 ### Quick Usage
 
@@ -575,10 +590,15 @@ Every operation that traverses the collection MUST pin an epoch guard BEFORE acc
 
 ```rust
 fn insert(&self, key: T) -> bool {
-    let _guard = epoch::pin();  // CRITICAL: Pin before traversing!
+    let _guard = self.guard().pin();  // CRITICAL: Pin the stored guard before traversing!
     self.inner.insert_from_internal(key, None).is_some()
 }
 ```
+
+Pinning always goes through the collection's **stored guard instance**
+(`Guard::pin(&self)`), so every pin, deferral, and guarded reference of one
+collection shares a single reclamation domain — the property domain-aware
+guards rely on.
 
 Without epoch guards, concurrent deletions can free nodes while another thread traverses them → use-after-free.
 
@@ -606,7 +626,6 @@ References to values are wrapped in `GuardedRef` types that bundle the reference
 data_structures/
 ├── mod.rs                         # Module exports and re-exports
 ├── README.md                      # This file
-├── iterable_collection.rs         # IterableCollection traits
 ├── ordered_iterator.rs            # OrderedIterator for batch operations
 ├── pair.rs                        # Pair<K,V> key-value wrapper (Ord by key only)
 │
@@ -617,11 +636,21 @@ data_structures/
 │   ├── marked_ptr_3bit.rs         # MarkedPtr (3-bit) for DELETE/UPDATE/DEL_NEXT
 │   └── sorted_collection.rs       # SortedCollection trait
 │
-├── sorted/                        # Sorted collection implementations
+├── sequential/                    # Exclusive mutation
+│   ├── mod.rs
+│   └── treap.rs                   # Search tree with a min-heap by priority
+│
+├── concurrent/                    # Concurrent API
+│   └── mod.rs                     # Re-exports lists, maps, tries and queue
+│
+├── queue/                         # Segmented MPSC queue
+│   ├── mod.rs
+│   └── mpsc.rs
+│
+├── sorted/                        # Concurrent lists and Treap re-export
 │   ├── mod.rs
 │   ├── sorted_list.rs             # SortedList (O(n) linked list)
-│   ├── skip_list.rs               # SkipList (O(log n))
-│   └── treap.rs                   # Treap implementation (sequential)
+│   └── skip_list.rs               # SkipList (O(log n))
 │
 ├── hash/                          # Hash-based collections
 │   ├── mod.rs
@@ -647,8 +676,7 @@ starfish-crossbeam/src/
 
 ```rust
 use starfish_crossbeam::EpochGuard;
-use starfish_core::data_structures::SkipList;
-use starfish_core::data_structures::sorted_collection::SortedCollection;
+use starfish_core::data_structures::concurrent::{SkipList, SortedCollection};
 
 // Create a thread-safe sorted collection
 let list: SkipList<i32, EpochGuard> = SkipList::new();
@@ -673,16 +701,15 @@ if let Some(val) = list.find(&5) {
     println!("Found: {}", *val);
 }
 
-// Atomic update (replace value, readers never see "missing")
-list.update(5);  // Replace 5 with 5 atomically
+// A set update checks whether the key exists.
+assert!(list.update(5));
 ```
 
 ### Hash Maps
 
 ```rust
 use starfish_crossbeam::EpochGuard;
-use starfish_core::data_structures::SplitOrderedHashMap;
-use starfish_core::data_structures::hash::map_collection::MapCollection;
+use starfish_core::data_structures::concurrent::{MapCollection, SplitOrderedHashMap};
 
 // Create a thread-safe hash map
 let map: SplitOrderedHashMap<String, i32, EpochGuard> = SplitOrderedHashMap::new();
@@ -700,7 +727,7 @@ if let Some(val) = map.get(&"alice".to_string()) {
 assert!(map.contains(&"bob".to_string()));
 
 // Atomic update (key is never "missing" during update)
-map.update("alice".to_string(), 150);
+assert!(map.update("alice".to_string(), 150));
 
 // Remove and get value
 let removed = map.remove(&"bob".to_string());
@@ -708,7 +735,7 @@ assert_eq!(removed, Some(200));
 
 // Apply function to value
 let doubled = map.find_and_apply(&"alice".to_string(), |_, v| v * 2);
-assert_eq!(doubled, Some(200));
+assert_eq!(doubled, Some(300));
 ```
 
 ## Design Rationale

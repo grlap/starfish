@@ -461,11 +461,10 @@ pub fn validate_new_token(
         Ok(d) => d.as_millis() as u64,
         Err(_) => return Ok(false),
     };
-    if now_ms < token_timestamp_ms || now_ms - token_timestamp_ms > NEW_TOKEN_MAX_AGE_SECS * 1000 {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(
+        now_ms >= token_timestamp_ms
+            && now_ms - token_timestamp_ms <= NEW_TOKEN_MAX_AGE_SECS * 1000,
+    )
 }
 
 #[cfg(test)]

@@ -5,7 +5,11 @@
 //! WSASend, WSARecv, etc.) for integration with the IOCP backend. The cross-platform
 //! UDP API also accepts ECN parameters even though Windows currently reports no ECN
 //! receive metadata and ignores outbound ECN markings in this backend.
+//! Both Windows managers submit socket operations after the reactor parks
+//! the owning task. It keeps the socket, payload, address buffers and OVERLAPPED
+//! alive until completion delivery.
 
+use crate::cooperative_io::io_deadlines::WaitDeadlines;
 use std::io;
 use std::mem;
 use std::net::Ipv4Addr;
@@ -16,9 +20,7 @@ use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::net::UdpSocket;
 use std::os::windows::io::AsRawSocket;
-use std::os::windows::io::FromRawSocket;
 use std::os::windows::io::RawSocket;
-use std::pin::Pin;
 use std::ptr;
 
 use socket2::Domain;
@@ -30,11 +32,11 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Foundation::ERROR_IO_PENDING;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Networking::WinSock::AcceptEx;
+use windows::Win32::Networking::WinSock::GetAcceptExSockaddrs;
 use windows::Win32::Networking::WinSock::SIO_GET_EXTENSION_FUNCTION_POINTER;
 use windows::Win32::Networking::WinSock::SO_UPDATE_ACCEPT_CONTEXT;
 use windows::Win32::Networking::WinSock::SO_UPDATE_CONNECT_CONTEXT;
 use windows::Win32::Networking::WinSock::SOCKADDR;
-use windows::Win32::Networking::WinSock::SOCKADDR_IN6;
 use windows::Win32::Networking::WinSock::SOCKADDR_STORAGE;
 use windows::Win32::Networking::WinSock::SOCKET;
 use windows::Win32::Networking::WinSock::SOL_SOCKET;
@@ -52,27 +54,59 @@ use windows::core::GUID;
 use windows::core::PSTR;
 
 use crate::cooperative_io::{
-    io_manager::local_io_manager, io_timeout::IOTimeout, udp_socket::UdpEcnCodepoint,
+    io_manager::with_local_io_manager,
+    io_operation_future::{Submission, SubmissionReceipt},
+    io_timeout::IOTimeout,
+    udp_socket::UdpEcnCodepoint,
 };
 
-use super::{completion_port_io_manager::CompletionPortIOManager, io_wait_future::IOWaitFuture};
+use super::{completion_port_io_manager::CompletionPortIOManager, io_operation::submit_and_wait};
 
 const ACCEPT_EX_SOCKET_BUFFER_SIZE: u32 = mem::size_of::<SOCKADDR_STORAGE>() as u32 + 16;
 
 const ACCEPT_EX_BUFFER_SIZE: usize = ACCEPT_EX_SOCKET_BUFFER_SIZE as usize * 2;
 
+// Winsock reports both synchronous success and WSA_IO_PENDING through
+// the completion path. Only other errors release the task immediately.
+fn socket_submitted(success: bool) -> io::Result<()> {
+    if !success {
+        // SAFETY: called immediately after the failing call on this thread.
+        let error = unsafe { WSAGetLastError() };
+        if error.0 != ERROR_IO_PENDING.0 as i32 {
+            return Err(io::Error::from_raw_os_error(error.0));
+        }
+    }
+    Ok(())
+}
+
+async fn socket_io(
+    socket: SOCKET,
+    deadlines: WaitDeadlines,
+    issue: impl FnMut(*mut OVERLAPPED) -> io::Result<()>,
+) -> io::Result<usize> {
+    submit_and_wait(
+        HANDLE(socket.0 as isize),
+        OVERLAPPED::default(),
+        deadlines,
+        issue,
+    )
+    .await
+}
+
 /// Registers a Socket Handle with IOManager.
 ///
 fn prepare_io_with_socket(socket: &SOCKET) -> Result<(), io::Error> {
-    local_io_manager::<CompletionPortIOManager>().map_or(Ok(()), |io_manager| {
+    with_local_io_manager::<CompletionPortIOManager, _>(|io_manager| {
         io_manager.prepare_io(HANDLE(socket.0 as isize))
     })
+    .unwrap_or(Ok(()))
 }
 
 fn prepare_io_with_raw_socket(raw_socket: &RawSocket) -> Result<(), io::Error> {
-    local_io_manager::<CompletionPortIOManager>().map_or(Ok(()), |io_manager| {
+    with_local_io_manager::<CompletionPortIOManager, _>(|io_manager| {
         io_manager.prepare_io(HANDLE(*raw_socket as isize))
     })
+    .unwrap_or(Ok(()))
 }
 
 fn create_socket(domain: Domain, socket_type: Type, protocol: Protocol) -> io::Result<Socket> {
@@ -146,43 +180,23 @@ pub(crate) async fn tcp_stream_connect(
     //
     let sock_addr = socket2::SockAddr::from(socket_address);
 
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future =
-        IOWaitFuture::new(HANDLE(raw_socket.0 as isize), overlapped_ptr, timeout);
-
-    // ConnectEx without sending any data.
-    //
-    let result = unsafe {
-        connect_ex(
-            raw_socket,
-            sock_addr.as_ptr() as *const SOCKADDR,
-            sock_addr.len(),
-            ptr::null(),
-            0,
-            ptr::null_mut(),
-            overlapped_ptr,
-        )
-    };
-
-    if result == false {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::from_raw_os_error(error.0));
-        }
-    }
-
-    // SAFETY: `sock_addr`, `overlapped`, and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let _sock_addr_pinned: Pin<&SockAddr> = unsafe { Pin::new_unchecked(&sock_addr) };
-
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    _ = pinned_io_wait_future.await?;
+    socket_io(raw_socket, WaitDeadlines::resolve(timeout), |overlapped| {
+        // SAFETY: the parked task retains the socket, address and OVERLAPPED
+        // through completion. ConnectEx sends no initial data.
+        let result = unsafe {
+            connect_ex(
+                raw_socket,
+                sock_addr.as_ptr().cast(),
+                sock_addr.len(),
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                overlapped,
+            )
+        };
+        socket_submitted(result.as_bool())
+    })
+    .await?;
 
     let result = unsafe { setsockopt(raw_socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, None) };
     if result != 0 {
@@ -200,49 +214,25 @@ pub(crate) async fn tcp_stream_read(
     buffer: &mut [u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    let tcp_stream_raw_socket = SOCKET(tcp_stream.as_raw_socket() as usize);
-
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future = IOWaitFuture::new(
-        HANDLE(tcp_stream_raw_socket.0 as isize),
-        overlapped_ptr,
-        timeout,
-    );
-
-    let wsabuf = WSABUF {
-        len: buffer.len() as u32,
-        buf: PSTR(buffer.as_mut_ptr()),
-    };
-    let mut flags: u32 = 0;
-
-    let result = unsafe {
-        WSARecv(
-            tcp_stream_raw_socket,
-            &[wsabuf],
-            None,
-            &mut flags as *mut _,
-            Some(overlapped_ptr),
-            None,
-        )
-    };
-
-    if result != 0 {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::from_raw_os_error(error.0));
-        }
-    }
-
-    // SAFETY: `overlapped` and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    let socket = SOCKET(tcp_stream.as_raw_socket() as usize);
+    let wsabuf = socket_buffer(buffer.as_mut_ptr(), buffer.len())?;
+    let mut flags = 0;
+    socket_io(socket, WaitDeadlines::resolve(timeout), |overlapped| {
+        // SAFETY: Winsock captures the descriptor during submission. The
+        // parked task retains flags and the exclusive buffer borrow.
+        let result = unsafe {
+            WSARecv(
+                socket,
+                &[wsabuf],
+                None,
+                ptr::addr_of_mut!(flags),
+                Some(overlapped),
+                None,
+            )
+        };
+        socket_submitted(result == 0)
+    })
+    .await
 }
 
 pub(crate) async fn tcp_stream_write(
@@ -250,48 +240,15 @@ pub(crate) async fn tcp_stream_write(
     buffer: &[u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    let tcp_stream_raw_socket = SOCKET(tcp_stream.as_raw_socket() as usize);
-
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future = IOWaitFuture::new(
-        HANDLE(tcp_stream_raw_socket.0 as isize),
-        overlapped_ptr,
-        timeout,
-    );
-
-    let wsabuf = WSABUF {
-        len: buffer.len() as u32,
-        buf: PSTR(buffer.as_ptr() as *mut _),
-    };
-
-    let result = unsafe {
-        WSASend(
-            tcp_stream_raw_socket,
-            &[wsabuf],
-            None,
-            0,
-            Some(overlapped_ptr),
-            None,
-        )
-    };
-
-    if result != 0 {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::from_raw_os_error(error.0));
-        }
-    }
-
-    // SAFETY: `overlapped` and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    let socket = SOCKET(tcp_stream.as_raw_socket() as usize);
+    let wsabuf = socket_buffer(buffer.as_ptr().cast_mut(), buffer.len())?;
+    socket_io(socket, WaitDeadlines::resolve(timeout), |overlapped| {
+        // SAFETY: Winsock captures the descriptor during submission and the
+        // parked task retains the socket and payload borrow until completion.
+        let result = unsafe { WSASend(socket, &[wsabuf], None, 0, Some(overlapped), None) };
+        socket_submitted(result == 0)
+    })
+    .await
 }
 
 pub(crate) async fn tcp_listener_bind<A: ToSocketAddrs>(
@@ -309,7 +266,7 @@ pub(crate) async fn tcp_listener_bind<A: ToSocketAddrs>(
 pub(crate) async fn tcp_listener_accept(
     tcp_listener: &mut TcpListener,
     timeout: &Option<IOTimeout>,
-) -> io::Result<TcpStream> {
+) -> io::Result<(TcpStream, SocketAddr)> {
     let raw_listen_socket = SOCKET(tcp_listener.as_raw_socket() as usize);
 
     // Infer address family from the listener's local address.
@@ -324,52 +281,29 @@ pub(crate) async fn tcp_listener_accept(
     let accept_socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     let raw_accept_socket = SOCKET(accept_socket.as_raw_socket() as usize);
 
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future = IOWaitFuture::new(
-        HANDLE(raw_listen_socket.0 as isize),
-        overlapped_ptr,
-        timeout,
-    );
-
-    // Buffer for AcceptEx address information.
-    //
     let mut accept_buffer = [0u8; ACCEPT_EX_BUFFER_SIZE];
-
-    let result = unsafe {
-        AcceptEx(
-            raw_listen_socket,
-            raw_accept_socket,
-            accept_buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            0,
-            ACCEPT_EX_SOCKET_BUFFER_SIZE, // Local address size
-            ACCEPT_EX_SOCKET_BUFFER_SIZE, // Remote address size
-            ptr::null_mut(),              // Bytes received
-            overlapped_ptr,
-        )
-    };
-
-    // AcceptEx returns TRUE on immediate success, FALSE on error/pending.
-    //
-    if result == false {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::from_raw_os_error(error.0));
-        }
-    }
-
-    // SAFETY: `accept_buffer`, `overlapped`, and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let _accept_buffer_pinned: Pin<&[u8; ACCEPT_EX_BUFFER_SIZE]> =
-        unsafe { Pin::new_unchecked(&accept_buffer) };
-
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let _ = pinned_io_wait_future.await?;
+    socket_io(
+        raw_listen_socket,
+        WaitDeadlines::resolve(timeout),
+        |overlapped| {
+            // SAFETY: the parked task retains both sockets and the storage for
+            // two address records until AcceptEx completes.
+            let result = unsafe {
+                AcceptEx(
+                    raw_listen_socket,
+                    raw_accept_socket,
+                    accept_buffer.as_mut_ptr().cast(),
+                    0,
+                    ACCEPT_EX_SOCKET_BUFFER_SIZE,
+                    ACCEPT_EX_SOCKET_BUFFER_SIZE,
+                    ptr::null_mut(),
+                    overlapped,
+                )
+            };
+            socket_submitted(result.as_bool())
+        },
+    )
+    .await?;
 
     let listen_socket_bytes = raw_listen_socket.0.to_ne_bytes();
 
@@ -387,16 +321,54 @@ pub(crate) async fn tcp_listener_accept(
         return Err(io::Error::from_raw_os_error(error.0));
     }
 
+    let stream = TcpStream::from(accept_socket);
+    #[cfg(all(test, not(loom)))]
+    crate::cooperative_io::tcp_listener::tests::before_peer_address(&stream);
+
     // Register accepted socket with IOManager (associate handle with completion port).
     //
     prepare_io_with_socket(&raw_accept_socket)?;
 
-    // Take the ownership of the raw_accept_socket.
-    //
-    let tcp_stream = unsafe { TcpStream::from_raw_socket(raw_accept_socket.0 as u64) };
-    std::mem::forget(accept_socket);
+    let peer = accepted_peer(&accept_buffer)?;
+    Ok((stream, peer))
+}
 
-    Ok(tcp_stream)
+// Read the address captured by AcceptEx even if the peer has since reset.
+fn accepted_peer(buffer: &[u8; ACCEPT_EX_BUFFER_SIZE]) -> io::Result<SocketAddr> {
+    let mut local = ptr::null_mut();
+    let mut remote = ptr::null_mut();
+    let mut local_len = 0;
+    let mut remote_len = 0;
+    // SAFETY: The completed AcceptEx used this buffer and the same lengths.
+    // Winsock returns pointers into the buffer, which stays live for the copy.
+    unsafe {
+        GetAcceptExSockaddrs(
+            buffer.as_ptr().cast(),
+            0,
+            ACCEPT_EX_SOCKET_BUFFER_SIZE,
+            ACCEPT_EX_SOCKET_BUFFER_SIZE,
+            &mut local,
+            &mut local_len,
+            &mut remote,
+            &mut remote_len,
+        );
+    }
+    // SAFETY: The remote address is a Winsock sockaddr. Copy its bytes into
+    // aligned storage after checking capacity, without dereferencing it as
+    // an aligned Rust struct.
+    let (_, address) = unsafe {
+        SockAddr::try_init(|storage, len| {
+            if remote.is_null() || remote_len <= 0 || remote_len > *len {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            ptr::copy_nonoverlapping(remote.cast::<u8>(), storage.cast(), remote_len as usize);
+            *len = remote_len;
+            Ok(())
+        })
+    }?;
+    address
+        .as_socket()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid TCP peer address"))
 }
 
 pub(crate) async fn udp_socket_bind<A: ToSocketAddrs>(socket_address: A) -> io::Result<UdpSocket> {
@@ -471,68 +443,34 @@ pub(crate) async fn udp_recv_from(
     buffer: &mut [u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<(usize, SocketAddr, Option<UdpEcnCodepoint>)> {
-    let raw_socket = SOCKET(udp_socket.as_raw_socket() as usize);
+    let socket = SOCKET(udp_socket.as_raw_socket() as usize);
+    let wsabuf = socket_buffer(buffer.as_mut_ptr(), buffer.len())?;
+    let mut address = SOCKADDR_STORAGE::default();
+    let mut len = mem::size_of::<SOCKADDR_STORAGE>() as i32;
+    let mut flags = 0;
+    let received = socket_io(socket, WaitDeadlines::resolve(timeout), |overlapped| {
+        // SAFETY: the parked task retains the socket, exclusive payload
+        // borrow and all three output fields until Winsock completes.
+        let result = unsafe {
+            WSARecvFrom(
+                socket,
+                &[wsabuf],
+                None,
+                ptr::addr_of_mut!(flags),
+                Some(ptr::addr_of_mut!(address).cast()),
+                Some(ptr::addr_of_mut!(len)),
+                Some(overlapped),
+                None,
+            )
+        };
+        socket_submitted(result == 0)
+    })
+    .await?;
 
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future =
-        IOWaitFuture::new(HANDLE(raw_socket.0 as isize), overlapped_ptr, timeout);
-
-    let wsabuf = WSABUF {
-        len: buffer.len() as u32,
-        buf: PSTR(buffer.as_mut_ptr()),
-    };
-    let mut flags: u32 = 0;
-    let mut sock_addr_from: SOCKADDR_IN6 = unsafe { mem::zeroed() };
-    let mut sock_addr_from_len: i32 = mem::size_of::<SOCKADDR_IN6>() as i32;
-
-    let result = unsafe {
-        WSARecvFrom(
-            raw_socket,
-            &[wsabuf],
-            None,
-            &mut flags as *mut _,
-            Some(&mut sock_addr_from as *mut _ as *mut SOCKADDR),
-            Some(&mut sock_addr_from_len as *mut _),
-            Some(overlapped_ptr),
-            None,
-        )
-    };
-
-    if result != 0 {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    // SAFETY: `sock_addr_from`, `overlapped`, and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let _sock_addr_from_pinned: Pin<&SOCKADDR_IN6> = unsafe { Pin::new_unchecked(&sock_addr_from) };
-
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    let received = pinned_io_wait_future.await?;
-
-    // Convert the raw sockaddr buffer to a SocketAddr via socket2.
-    // SOCKADDR_IN6 is smaller than sockaddr_storage, so the transmute is safe.
-    //
-    let mut storage: SOCKADDR_STORAGE = unsafe { mem::zeroed() };
-    unsafe {
-        ptr::copy_nonoverlapping(
-            &sock_addr_from as *const _ as *const u8,
-            &mut storage as *mut _ as *mut u8,
-            sock_addr_from_len as usize,
-        );
-    }
-    // SAFETY: `windows::SOCKADDR_STORAGE` and socket2's internal `sockaddr_storage`
-    // (from `windows-sys`) are layout-identical C structs.
+    // SAFETY: Winsock completed the receive into this storage and returned
+    // the address length. The two sockaddr_storage types share the C layout.
     #[allow(clippy::missing_transmute_annotations)]
-    let sock_addr = unsafe { SockAddr::new(mem::transmute(storage), sock_addr_from_len) };
+    let sock_addr = unsafe { SockAddr::new(mem::transmute(address), len) };
 
     let socket_addr = sock_addr.as_socket().ok_or(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -542,56 +480,47 @@ pub(crate) async fn udp_recv_from(
     Ok((received, socket_addr, None))
 }
 
+fn socket_buffer(data: *mut u8, len: usize) -> io::Result<WSABUF> {
+    Ok(WSABUF {
+        len: u32::try_from(len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket buffer exceeds WSABUF length",
+            )
+        })?,
+        buf: PSTR(data),
+    })
+}
+
 pub(crate) async fn udp_send_to(
     udp_socket: &UdpSocket,
     socket_address: SocketAddr,
     buffer: &[u8],
-    timeout: &Option<IOTimeout>,
+    submission: Submission,
     _ecn: Option<UdpEcnCodepoint>,
 ) -> io::Result<usize> {
-    let raw_socket = SOCKET(udp_socket.as_raw_socket() as usize);
-
-    let dest_addr = SockAddr::from(socket_address);
-
-    let mut overlapped = OVERLAPPED::default();
-    let overlapped_ptr = ptr::addr_of_mut!(overlapped);
-
-    let mut io_wait_future =
-        IOWaitFuture::new(HANDLE(raw_socket.0 as isize), overlapped_ptr, timeout);
-
-    let wsabuf = WSABUF {
-        len: buffer.len() as u32,
-        buf: PSTR(buffer.as_ptr() as *mut _),
-    };
-
-    let result = unsafe {
-        WSASendTo(
-            raw_socket,
-            &[wsabuf],
-            None,
-            0,
-            Some(dest_addr.as_ptr() as *const SOCKADDR),
-            dest_addr.len(),
-            Some(overlapped_ptr),
-            None,
-        )
-    };
-
-    if result != 0 {
-        let error = unsafe { WSAGetLastError() };
-
-        if error.0 != ERROR_IO_PENDING.0 as i32 {
-            return Err(io::Error::from_raw_os_error(error.0));
-        }
-    }
-
-    // SAFETY: `dest_addr`, `overlapped`, and `io_wait_future` are state-machine locals
-    // pinned by the async fn's Box allocation. They won't move before the await completes.
-    //
-    let _dest_addr_pinned: Pin<&SockAddr> = unsafe { Pin::new_unchecked(&dest_addr) };
-
-    let pinned_io_wait_future: Pin<&mut IOWaitFuture> =
-        unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    let (deadlines, receipt) = submission.into_parts();
+    let socket = SOCKET(udp_socket.as_raw_socket() as usize);
+    let destination = SockAddr::from(socket_address);
+    let wsabuf = socket_buffer(buffer.as_ptr().cast_mut(), buffer.len())?;
+    socket_io(socket, deadlines, |overlapped| {
+        SubmissionReceipt::submit(receipt.as_ref(), || {
+            // SAFETY: Winsock captures the descriptor during submission.
+            // The parked task retains the destination and payload borrow.
+            let result = unsafe {
+                WSASendTo(
+                    socket,
+                    &[wsabuf],
+                    None,
+                    0,
+                    Some(destination.as_ptr().cast()),
+                    destination.len(),
+                    Some(overlapped),
+                    None,
+                )
+            };
+            socket_submitted(result == 0)
+        })
+    })
+    .await
 }

@@ -2,27 +2,52 @@
 //!
 //! Defines `IOManager`, the platform-agnostic trait for submitting and completing
 //! async I/O operations, along with `IOManagerHolder` and `IOManagerCreateOptions`
-//! for reactor-level I/O manager lifecycle management. `local_io_manager<T>()`
-//! provides a safe accessor to the thread-local `IOManager` downcast to a concrete
-//! type, returning `None` when no reactor is running on the current thread.
+//! for reactor-level I/O manager lifecycle management.
+//! `with_local_io_manager<T, R>()` provides closure-scoped access to the
+//! thread-local manager downcast to a concrete type, returning `None` when no
+//! reactor is running on the current thread.
 
 use std::any;
 use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::reactor::FutureRuntime;
 
-use super::io_wait_future::IOWaitFuture;
+use crate::cooperative_io::io_operation_future::IOOperationFuture;
 
-/// Returns a reference to the thread-local `IOManager` downcast to `T`, if a
+/// Runs `operation` with the thread-local `IOManager` downcast to `T`, if a
 /// reactor is running on the current thread.
-pub(crate) fn local_io_manager<T: IOManager + 'static>() -> Option<&'static mut T> {
+///
+/// Neither the scoped reactor reference nor the I/O-manager borrow guard can
+/// escape this call, so no retained `RefMut` can outlive its reactor.
+pub(crate) fn with_local_io_manager<T, R>(operation: impl FnOnce(&mut T) -> R) -> Option<R>
+where
+    T: IOManager + 'static,
+{
     use crate::reactor::Reactor;
 
     if !Reactor::has_local_instance() {
         return None;
     }
 
-    Reactor::local_instance().io_manager::<T>()
+    Reactor::with_local(|reactor| reactor.with_concrete_io_manager::<T, R>(operation))
+}
+
+/// Cross-thread handle for waking one reactor I/O manager.
+///
+/// This is deliberately separate from [`IOManager`]: the manager itself is
+/// mutated only by its owning reactor thread, while cloned wake handles may be
+/// used concurrently by external schedulers.
+pub(crate) trait IOWaker: Send + Sync {
+    fn wake(&self);
+}
+
+#[derive(Default)]
+struct NoopIOWaker;
+
+impl IOWaker for NoopIOWaker {
+    fn wake(&self) {}
 }
 
 /// Outcome of a blocking [`IOManager::wait_for_io`] call.
@@ -40,6 +65,12 @@ pub(crate) enum WaitResult {
     TimedOut,
 }
 
+pub(crate) const TERMINAL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn terminal_io_deadline() -> Instant {
+    Instant::now() + TERMINAL_IO_TIMEOUT
+}
+
 /// IO manager handles pooling and tracking of I/O operations.
 ///
 pub(crate) trait IOManager: any::Any {
@@ -47,18 +78,32 @@ pub(crate) trait IOManager: any::Any {
 
     /// Returns FutureRuntime associated with next completed IO Future if available.
     ///
-    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOWaitFuture)>;
+    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOOperationFuture)>;
 
-    /// Registers IOWaitFuture. Future will wait until pending IO is completed.
+    /// Registers a pinned wait after its owning runtime has been parked.
+    /// Managers issue the operation here. A submission error
+    /// returns directly to the parked task without adding an active operation.
     ///
     fn register_io_wait(
         &mut self,
-        io_wait_future_ptr: *const IOWaitFuture,
+        io_wait_future_ptr: *const IOOperationFuture,
     ) -> Result<(), io::Error>;
 
-    // Cancels an outstanding IO.
-    //
-    fn cancel_io_wait(&mut self, io_wait_future_ptr: *const IOWaitFuture) -> Result<(), io::Error>;
+    /// Request cancellation of an outstanding operation. Its runtime and buffers
+    /// remain parked until completion, including when the request fails.
+    /// Return `WouldBlock` only for a transient refusal before staging any
+    /// cancellation. The reactor will retry while the operation is still parked.
+    fn cancel_io_wait(
+        &mut self,
+        io_wait_future_ptr: *const IOOperationFuture,
+    ) -> Result<(), io::Error>;
+
+    /// Request cancellation, then return owners whose kernel operations have
+    /// ended. On deadline expiry any remaining owners must stay pinned and
+    /// visible to `has_active_io` so the reactor can report shutdown failure.
+    fn drain_terminated_io(&mut self, _deadline: Instant) -> Vec<FutureRuntime> {
+        Vec::new()
+    }
 
     /// Blocks the calling (reactor) thread until an I/O completion is ready,
     /// [`IOManager::wake`] is called from another thread, or `timeout`
@@ -79,9 +124,17 @@ pub(crate) trait IOManager: any::Any {
         WaitResult::TimedOut
     }
 
-    /// Wakes a thread blocked in [`IOManager::wait_for_io`]. Must be safe to
-    /// call from any thread (`&self`, no reactor state). Pairs with the
-    /// `wait_for_io` default: a backend that never sleeps needs no wake.
+    /// Returns an independently owned, thread-safe wake handle.
+    ///
+    /// Backends that never sleep use the no-op default.
+    fn waker(&self) -> Arc<dyn IOWaker> {
+        Arc::new(NoopIOWaker)
+    }
+
+    /// Wakes a thread blocked in [`IOManager::wait_for_io`].
+    ///
+    /// Kept for direct backend tests; cross-thread reactor scheduling uses
+    /// [`IOManager::waker`] so it never aliases the mutable manager object.
     fn wake(&self) {}
 
     fn as_any(&mut self) -> &mut dyn any::Any
@@ -112,15 +165,15 @@ impl IOManager for NoopIOManager {
         false
     }
 
-    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOWaitFuture)> {
+    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOOperationFuture)> {
         None
     }
 
-    fn register_io_wait(&mut self, _: *const IOWaitFuture) -> Result<(), io::Error> {
+    fn register_io_wait(&mut self, _: *const IOOperationFuture) -> Result<(), io::Error> {
         Ok(())
     }
 
-    fn cancel_io_wait(&mut self, _: *const IOWaitFuture) -> Result<(), io::Error> {
+    fn cancel_io_wait(&mut self, _: *const IOOperationFuture) -> Result<(), io::Error> {
         Ok(())
     }
 

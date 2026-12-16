@@ -1,19 +1,18 @@
 //! Linux file I/O via io_uring opcodes.
 //!
 //! Implements async file read and write by submitting io_uring `Read` and `Write`
-//! opcodes, returning `IOWaitFuture` instances that complete when the kernel signals.
+//! opcodes, returning `IOOperationFuture` instances that complete when the kernel signals.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::pin::Pin;
 
 use io_uring::{opcode, types};
 
 use crate::cooperative_io::file_open_options::{AsyncOpenOptions, FileOpenOptions};
 use crate::cooperative_io::io_timeout::IOTimeout;
 
-use super::io_wait_future::IOWaitFuture;
+use crate::cooperative_io::io_operation_future::IOOperationFuture;
 
 impl AsyncOpenOptions for OpenOptions {
     fn as_async_io(&mut self) -> FileOpenOptions<'_> {
@@ -56,9 +55,7 @@ pub(crate) async fn read_file(
     buf: &mut [u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::Read::new(
             types::Fd(file.as_raw_fd()),
             buf.as_mut_ptr(),
@@ -69,9 +66,7 @@ pub(crate) async fn read_file(
         timeout,
     );
 
-    let pinned_io_wait_future = unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    operation.await
 }
 
 pub(crate) async fn write_file(
@@ -80,16 +75,12 @@ pub(crate) async fn write_file(
     buf: &[u8],
     timeout: &Option<IOTimeout>,
 ) -> io::Result<usize> {
-    // Create IOWaitFuture and wait for the operation to complete.
-    //
-    let mut io_wait_future = IOWaitFuture::new(
+    let operation = IOOperationFuture::new(
         opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), buf.len() as u32)
             .offset(USE_FILE_POSITION)
             .build(),
         timeout,
     );
 
-    let pinned_io_wait_future = unsafe { Pin::new_unchecked(&mut io_wait_future) };
-
-    pinned_io_wait_future.await
+    operation.await
 }

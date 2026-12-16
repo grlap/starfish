@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-starfish-http = { path = ".." }
+starfish-http = { path = "..", features = ["fuzz-support"] }
 
 [[bin]]
 name = "h3_frame_decode"
@@ -21,6 +21,13 @@ bench = false
 [[bin]]
 name = "qpack_decode"
 path = "fuzz_targets/qpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_decode"
+path = "fuzz_targets/content_decode.rs"
 test = false
 doc = false
 bench = false

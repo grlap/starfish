@@ -1,16 +1,22 @@
 # starfish-db
 
-Transactional database with integrated stream processing, built on the starfish async runtime.
+Proposed transactional database with stream processing on the Starfish async runtime.
+
+`starfish-db` is an assembly scaffold. [`starfish-storage`](../starfish-storage/README.md)
+exports the ordered `VersionIndex` interface and its entry types. Its
+[V2 model](../starfish-storage/docs/VERIFICATION.md#3-running-the-v2-model)
+exercises MVCC visibility and compaction in tests. The database API, storage
+engine and deployment modes below are planned.
 
 ## Overview
 
-`starfish-db` is a high-performance database designed for applications requiring:
+The design targets applications that need the following capabilities.
 
-- **ACID transactions** with configurable isolation levels
+- **ACID transactions** with read committed and snapshot isolation
 - **Integrated stream processing** - read, process, and commit atomically (exactly-once semantics)
-- **Kafka-compatible protocol** - use existing Kafka clients
+- **Kafka protocol subset** for Produce, Fetch and Offsets requests
 - **Disaggregated architecture** - separate compute and storage for scalability
-- **Lock-free indexing** leveraging `starfish-core` data structures
+- **Ordered indexes** shared by tasks on one reactor or across threads
 - **Cross-platform async I/O** via `starfish-reactor`
 
 ## Deployment Modes
@@ -73,13 +79,16 @@ Separate compute and storage for horizontal scaling.
 
 ## Architecture
 
+This diagram shows the proposed layers. The [choice of on-disk index](docs/DESIGN.md#2-open-design-questions)
+is still open.
+
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                        Client API                               │
 │  (Database → Table → Transaction → Stream)                      │
 ├─────────────────────────────────────────────────────────────────┤
 │                   Stream Protocol Layer                         │
-│  (Kafka protocol compatibility)                                 │
+│  (Kafka protocol subset)                                        │
 ├─────────────────────────────────────────────────────────────────┤
 │                    Transaction Layer                            │
 │  (TransactionManager → MVCC → Streams as Tables)                │
@@ -100,7 +109,8 @@ Separate compute and storage for horizontal scaling.
 
 ## Modules
 
-`starfish-db` currently has a single top-level module (`lib.rs`) that serves as the assembly crate, re-exporting and orchestrating the component crates below.
+The only module, [`lib.rs`](src/lib.rs), outlines the planned assembly.
+It has no component re-exports yet.
 
 ## Component Crates
 
@@ -114,14 +124,14 @@ Separate compute and storage for horizontal scaling.
                ▼                   ▼                   ▼
       ┌─────────────────┐ ┌───────────────┐ ┌─────────────────┐
       │ starfish-stream │ │starfish-query │ │starfish-wal-    │
-      │ (Kafka protocol)│ │  (future)     │ │server (Paxos)   │
+      │ (Kafka subset)  │ │  (future)     │ │server (Paxos)   │
       └────────┬────────┘ └───────────────┘ └────────┬────────┘
                │                                     │
                └──────────────────┬──────────────────┘
                                   │
                                   ▼
                     ┌─────────────────────────┐
-                    │    starfish-storage     │  ← Complete storage engine
+                    │    starfish-storage     │  ← Planned storage engine
                     │  ┌───────────────────┐  │
                     │  │ WAL, Transactions │  │
                     │  │ MVCC, Recovery    │  │
@@ -132,11 +142,11 @@ Separate compute and storage for horizontal scaling.
                     └─────────────────────────┘
 ```
 
-| Crate | Purpose |
+| Crate | Role in the proposed database |
 |-------|---------|
 | `starfish-db` | Final assembly - high-level Database/Table API |
-| `starfish-storage` | **Complete storage engine**: WAL, transactions, MVCC, buffer pool, pages, indexes, LSM |
-| `starfish-stream` | Kafka-compatible protocol, stream semantics on top of storage |
+| `starfish-storage` | Defines `VersionIndex` today. The planned engine adds transactions, WAL, recovery, pages, a buffer pool and indexes. |
+| `starfish-stream` | Kafka protocol subset and stream operations on top of storage |
 | `starfish-wal-server` | Distributed WAL servers with Paxos (for disaggregated mode only) |
 | `starfish-query` | SQL parsing & execution (future) |
 
@@ -144,7 +154,7 @@ Separate compute and storage for horizontal scaling.
 
 ### Streams are Transactional Tables
 
-Streams in starfish-db are first-class citizens backed by the same transactional engine:
+The proposed engine would commit stream and table writes together.
 
 - **Append-only tables** with partition keys
 - **Consumer groups** track offsets (stored as regular table rows)
@@ -152,13 +162,12 @@ Streams in starfish-db are first-class citizens backed by the same transactional
 
 ### Transactional Stream Processing Example
 
+This pseudocode uses one snapshot for the whole transaction. The method
+names illustrate the design and are subject to change.
+
 ```rust
-use starfish_db::{Database, IsolationLevel};
-
 let db = Database::open("my_data", Options::default()).await?;
-
-// Start transaction
-let txn = db.begin(IsolationLevel::RepeatableRead).await?;
+let txn = db.begin_snapshot().await?;
 
 // 1. Read from input stream (consumer group tracks offset)
 let records = txn.stream("orders")
@@ -207,7 +216,9 @@ txn.commit().await?;
 
 ### Storage Engine (`starfish-storage`)
 
-Complete transactional storage engine:
+The [MVCC proposal](../starfish-storage/docs/mvcc-skiplist.md#one-mvcc-engine)
+uses one engine over either a cooperative or a concurrent index. Both
+production adapters and the following storage services are planned.
 
 **WAL (Write-Ahead Log)**
 - Append-only durability log
@@ -216,17 +227,21 @@ Complete transactional storage engine:
 - Configurable sync policies
 
 **Transactions & MVCC**
-- ACID transaction support
-- Multi-Version Concurrency Control
-- Snapshot isolation (default)
-- SSI for serializable
 
-| Isolation Level | Description |
-|-----------------|-------------|
-| `ReadUncommitted` | No isolation (dirty reads allowed) |
-| `ReadCommitted` | See only committed data |
-| `RepeatableRead` | Snapshot at transaction start |
-| `Serializable` | Full serializability via SSI |
+Each immutable version has a composite key ordered by user key ascending
+and writer transaction ID descending. Writers can commit out of ID order.
+For each key, the transaction reads its own last write first. Otherwise
+it selects the greatest committed position below the snapshot's exclusive
+cutoff. A winning tombstone hides the key.
+
+| Proposed isolation level | [Snapshot and conflict rules](../starfish-storage/docs/mvcc-skiplist.md#transaction-lifecycle) |
+|--------------------------|-----------------------------|
+| Read committed | Take a new snapshot for each statement. Two unconditional writes to the same key can both commit. The later commit wins. |
+| Snapshot isolation | Keep one snapshot from transaction start. Abort if another writer committed a value or tombstone for any key in the write set at or after the cutoff. |
+
+The proposal leaves the default isolation level open. Serializable
+isolation would need additional checks for read dependencies and
+predicates. Serializable snapshot isolation (SSI) is one option to evaluate.
 
 **Buffer Pool & Pages**
 - LRU-K page cache with pinning
@@ -234,7 +249,7 @@ Complete transactional storage engine:
 - Dirty page tracking and background flush
 
 **Indexes**
-- SkipList (lock-free, range scans)
+- Cooperative and concurrent skip lists for ordered version scans
 - Hash (O(1) point lookups)
 - LSM Tree (write-heavy, large datasets)
 
@@ -247,7 +262,7 @@ For disaggregated mode only:
 
 ### Stream Layer (`starfish-stream`)
 
-Kafka-compatible streaming:
+The proposed stream layer supports the following operations.
 - **Kafka protocol subset** - Produce, Fetch, Offsets (v0-v3)
 - **Partitioned topics** - scalable parallel processing
 - **Consumer groups** - coordinated consumption
@@ -264,13 +279,14 @@ basic produce/consume operations. Full Kafka API compatibility is not a goal.
 | WAL servers | Dedicated | Separate from page servers for latency |
 | Page versioning | Hybrid | Recent versions cached, old from WAL |
 | Streams | As tables | Unified transactional model |
-| Protocol | Kafka-compatible | Ecosystem compatibility |
+| Protocol | Kafka protocol subset | Support basic produce and consume operations |
 | Serialization | rkyv | Zero-copy deserialization |
 
 ## Implementation Phases
 
 ### Phase 0: Crate Scaffolding
-- [ ] Create `starfish-storage` module structure
+- [x] Define the ordered version interface in [`starfish_storage::mvcc`](../starfish-storage/src/mvcc.rs)
+- [ ] Add the remaining storage modules as their protocols are verified
 - [ ] Create `starfish-stream` crate skeleton
 - [ ] Create `starfish-wal-server` crate skeleton
 - [ ] Establish dependency graph between crates
@@ -291,13 +307,12 @@ basic produce/consume operations. Full Kafka API compatibility is not a goal.
 
 ### Phase 3: Transaction Support (`starfish-storage`)
 - [ ] Transaction manager (begin/commit/abort)
-- [ ] MVCC version chains
-- [ ] Snapshot isolation (default)
-- [ ] Read committed isolation
-- [ ] SSI for serializable (conflict detection)
+- [ ] Implement MVCC visibility over immutable entries keyed by user key and writer ID
+- [ ] Verify snapshot isolation and read committed against the V2 histories
+- [ ] Evaluate stronger isolation levels and their verification requirements
 
 ### Phase 4: Indexes (`starfish-storage`)
-- [ ] SkipList index (wrapping starfish-core)
+- [ ] Implement cooperative and concurrent `VersionIndex` adapters and replay the same histories against both
 - [ ] Hash index for point lookups
 - [ ] LSM Tree for write-heavy workloads
 - [ ] Compaction strategies
@@ -331,11 +346,10 @@ basic produce/consume operations. Full Kafka API compatibility is not a goal.
 
 ## Dependencies
 
-- `starfish-core` - Lock-free data structures
-- `starfish-reactor` - Async I/O runtime
-- `starfish-crossbeam` - Epoch-based memory reclamation
-- `rkyv` - Zero-copy serialization
-- `crc32fast` - Checksum for WAL integrity
+[`starfish-db`](Cargo.toml) has no production dependencies yet.
+[`starfish-storage`](../starfish-storage/Cargo.toml) currently depends on
+`starfish-core` for `Pair`. The [storage design](../starfish-storage/docs/DESIGN.md)
+leaves integration with reactor I/O and epoch domains open.
 
 ## References
 

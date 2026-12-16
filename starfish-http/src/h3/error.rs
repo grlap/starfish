@@ -1,4 +1,4 @@
-//! HTTP/3 application error codes (RFC 9114 §8.1).
+//! HTTP/3 and QPACK application error codes (RFC 9114 §8.1; RFC 9204 §6).
 //!
 //! These error codes are used in QUIC `CONNECTION_CLOSE` (type 0x1d) and
 //! `RESET_STREAM` frames to signal HTTP/3-level protocol errors to the peer.
@@ -62,6 +62,18 @@ pub const H3_CONNECT_ERROR: u64 = 0x010f;
 /// retry over HTTP/1.1.
 pub const H3_VERSION_FALLBACK: u64 = 0x0110;
 
+/// A QPACK decoder failed to interpret an encoded field section (RFC 9204 section 6.2).
+///
+/// Exceeding the advertised decoded field-section limit is a local resource
+/// policy rejection and does not use this connection-fatal code.
+pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
+
+/// A peer encoder stream contained an invalid QPACK instruction.
+pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
+
+/// A peer decoder stream contained an invalid QPACK instruction.
+pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
+
 /// Returns a human-readable name for an HTTP/3 error code.
 pub fn error_code_name(code: u64) -> &'static str {
     match code {
@@ -82,6 +94,9 @@ pub fn error_code_name(code: u64) -> &'static str {
         H3_MESSAGE_ERROR => "H3_MESSAGE_ERROR",
         H3_CONNECT_ERROR => "H3_CONNECT_ERROR",
         H3_VERSION_FALLBACK => "H3_VERSION_FALLBACK",
+        QPACK_DECOMPRESSION_FAILED => "QPACK_DECOMPRESSION_FAILED",
+        QPACK_ENCODER_STREAM_ERROR => "QPACK_ENCODER_STREAM_ERROR",
+        QPACK_DECODER_STREAM_ERROR => "QPACK_DECODER_STREAM_ERROR",
         _ => "UNKNOWN",
     }
 }
@@ -109,6 +124,9 @@ mod tests {
         assert_eq!(H3_MESSAGE_ERROR, 0x010e);
         assert_eq!(H3_CONNECT_ERROR, 0x010f);
         assert_eq!(H3_VERSION_FALLBACK, 0x0110);
+        assert_eq!(QPACK_DECOMPRESSION_FAILED, 0x0200);
+        assert_eq!(QPACK_ENCODER_STREAM_ERROR, 0x0201);
+        assert_eq!(QPACK_DECODER_STREAM_ERROR, 0x0202);
     }
 
     #[test]

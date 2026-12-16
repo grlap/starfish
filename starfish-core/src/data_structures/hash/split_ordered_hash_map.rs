@@ -6,17 +6,16 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
+use crate::data_structures::hash::map_collection::facade;
 use crate::data_structures::hash::{MapCollection, MapCollectionInternal, MapNode};
 use crate::data_structures::sorted::sorted_list::{ListNodePosition, SortedList, SortedListNode};
-use crate::data_structures::{
-    CollectionNode, MarkedPtr, NodePosition, SortedCollection, SortedCollectionInternal,
-};
-use crate::guard::Guard;
+use crate::data_structures::{CollectionNode, MarkedPtr, NodePosition, SortedCollectionInternal};
+use crate::guard::{Guard, Reclaims};
 
 const INITIAL_BUCKETS: usize = 16;
+const MAX_BUCKETS: usize = 1 << 16;
 const MAX_LOAD: usize = 4;
 
 /// A unified entry type for the split-ordered list.
@@ -169,11 +168,11 @@ Buckets form a binary tree where parent(b) = b with highest bit cleared:
 Bucket 0: '0000' -> parent: 0 (root)
 Bucket 1: '0001' -> parent: 0 (clear bit 0)
 Bucket 2: '0010' -> parent: 0 (clear bit 1)  
-Bucket 3: '0011' -> parent: 2 (clear bit 0, keeping bit 1)
+Bucket 3: '0011' -> parent: 1 (clear bit 1)
 Bucket 4: '0100' -> parent: 0 (clear bit 2)
-Bucket 5: '0101' -> parent: 4 (clear bit 0, keeping bit 2)
-Bucket 6: '0110' -> parent: 4 (clear bit 1, keeping bit 2)
-Bucket 7: '0111' -> parent: 6 (clear bit 0, keeping bits 1&2)
+Bucket 5: '0101' -> parent: 1 (clear bit 2)
+Bucket 6: '0110' -> parent: 2 (clear bit 2)
+Bucket 7: '0111' -> parent: 3 (clear bit 2)
 
 
 ### 4. Bucket Splitting During Resize
@@ -187,10 +186,10 @@ When table doubles from N to 2N buckets:
 
 ### 5. Lazy Sentinel Initialization
 Sentinels are inserted only when first accessed:
-1. Thread needs bucket 7
-2. Checks parent (bucket 6) exists, initializes if needed
-3. Recursively ensures parent chain up to root
-4. Inserts sentinel 7 after parent sentinel 6
+1. Look up bucket 7 in the sentinel table.
+2. On a miss, initialize its parent chain (3, 1, 0) as needed.
+3. Insert sentinel 7 from parent 3, or find the sentinel another thread inserted.
+4. Publish the permanent sentinel pointer in slot 7. Any caller can finish this step.
 
 ## Example Walkthrough
 
@@ -201,7 +200,7 @@ Table with 4 buckets, inserting key with hash=5:
 
 After resize to 8 buckets, same key:
 1. Bucket = 5 % 8 = 5  
-2. Ensure sentinel 5 exists (parent is 4, then 0)
+2. Ensure sentinel 5 exists (parent is 1, then 0)
 3. Entry is already in correct position due to reverse-bit ordering
 
 ## Memory Layout Example
@@ -219,35 +218,45 @@ Where:
 ## Implementation Details
 
 - Sentinel table: Pre-allocated array of pointers for O(1) bucket access
-- Bitmap: Tracks which buckets have been initialized  
 - Max buckets: Currently 65536 (2^16), pre-allocated
 - Resize: Just increments logical bucket count, no data movement"#]
 pub struct SplitOrderedHashMap<K, V, G: Guard, S = RandomState> {
     list: SortedList<SplitOrderedEntry<K, V>, G>,
-    size: AtomicUsize,
+    // A removal may be counted before its matching insertion.
+    size: AtomicIsize,
     bucket_size: AtomicUsize,
-    // Pre-allocated tables - we never replace these, just use more buckets as needed
+    // Growth makes more slots in the preallocated table accessible.
     sentinel_table: Vec<AtomicPtr<SortedListNode<SplitOrderedEntry<K, V>>>>,
-    buckets_initialized: Vec<AtomicUsize>, // Bitmap for initialized buckets
     hasher: S,
 }
 
 impl<K, V, G> SplitOrderedHashMap<K, V, G, RandomState>
 where
     K: Hash + Eq + Ord + Clone,
-    V: Clone,
-    G: Guard,
+    G: Reclaims<SplitOrderedEntry<K, V>>,
 {
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    where
+        G: Default,
+    {
         Self::with_hasher(RandomState::new())
+    }
+
+    /// Create a new map using `guard` for memory reclamation.
+    ///
+    /// Use this when the guard carries per-instance context (e.g. a
+    /// domain-aware guard bound to a specific reclamation domain); every pin,
+    /// deferral, and guarded reference of this map goes through it (the
+    /// guard is stored in the map's inner sorted list).
+    pub fn with_guard(guard: G) -> Self {
+        Self::with_hasher_and_guard(RandomState::new(), guard)
     }
 }
 
 impl<K, V, G> Default for SplitOrderedHashMap<K, V, G, RandomState>
 where
     K: Hash + Eq + Ord + Clone,
-    V: Clone,
-    G: Guard,
+    G: Reclaims<SplitOrderedEntry<K, V>> + Default,
 {
     fn default() -> Self {
         Self::new()
@@ -257,80 +266,70 @@ where
 impl<K, V, G, S> SplitOrderedHashMap<K, V, G, S>
 where
     K: Hash + Eq + Ord + Clone,
-    V: Clone,
-    G: Guard,
+    G: Reclaims<SplitOrderedEntry<K, V>>,
     S: BuildHasher,
 {
-    pub fn with_hasher(hasher: S) -> Self {
+    pub fn with_hasher(hasher: S) -> Self
+    where
+        G: Default,
+    {
         Self::with_hasher_and_capacity(hasher, INITIAL_BUCKETS)
+    }
+
+    /// Create a new map with a specific hasher and reclamation guard.
+    /// See [`SplitOrderedHashMap::with_guard`].
+    pub fn with_hasher_and_guard(hasher: S, guard: G) -> Self {
+        Self::with_hasher_capacity_and_guard(hasher, INITIAL_BUCKETS, guard)
     }
 
     /// Creates a new split-ordered hashmap with specified hasher and initial capacity.
     /// Pre-allocates space for future growth to avoid reallocation during resize.
-    /// Following the paper, we allocate once and use more buckets as needed.
-    pub fn with_hasher_and_capacity(hasher: S, initial_buckets: usize) -> Self {
-        let list = SortedList::new();
+    /// The bucket count is clamped to 1..=65,536 and rounded up to a power of two.
+    pub fn with_hasher_and_capacity(hasher: S, initial_buckets: usize) -> Self
+    where
+        G: Default,
+    {
+        Self::with_hasher_capacity_and_guard(hasher, initial_buckets, G::default())
+    }
 
-        // Insert sentinel for bucket 0
-        let sentinel_0 = SplitOrderedEntry::new_sentinel(0);
-        SortedCollection::insert(&list, sentinel_0.clone());
+    /// Creates a map with a specific hasher, initial capacity, and
+    /// reclamation guard.
+    ///
+    /// This combines the tuning control of
+    /// [`SplitOrderedHashMap::with_hasher_and_capacity`] with the
+    /// per-instance routing guarantee of
+    /// [`SplitOrderedHashMap::with_hasher_and_guard`].
+    pub fn with_hasher_capacity_and_guard(hasher: S, initial_buckets: usize, guard: G) -> Self {
+        let list = SortedList::with_guard(guard);
 
-        // Find sentinel 0 using find_from
-        let head = list.head.load(Ordering::Acquire);
-        let head_pos = ListNodePosition::from_node(head);
-        // SAFETY: single-threaded construction — no concurrent access or reclamation.
-        let loc = unsafe { list.find_from_internal(Some(&head_pos), &sentinel_0, true) };
-
-        let sentinel_0_ptr = match loc {
-            Some(pos) => pos.node_ptr(),
-            None => panic!("Failed to find sentinel 0 after insertion"),
+        let initial_buckets = initial_buckets.clamp(1, MAX_BUCKETS).next_power_of_two();
+        let root = {
+            let _guard = SortedCollectionInternal::guard(&list).pin();
+            // SAFETY: the list is pinned and exclusively owned during construction.
+            unsafe { list.insert_from_internal(SplitOrderedEntry::new_sentinel(0), None) }
+                .expect("the empty list must accept the root sentinel")
+                .node_ptr()
         };
-
-        // Pre-allocate tables large enough for all future growth
-        const MAX_BUCKETS: usize = 1 << 16; // Support up to 65K buckets
-
-        // Allocate the full MAX_BUCKETS, not just initial_buckets!
-        let mut sentinel_vec = Vec::with_capacity(MAX_BUCKETS);
-
-        // First entry points to sentinel 0
-        sentinel_vec.push(AtomicPtr::new(sentinel_0_ptr));
-
-        // Rest are null (uninitialized)
-        for _ in 1..MAX_BUCKETS {
-            sentinel_vec.push(AtomicPtr::new(ptr::null_mut()));
-        }
-
-        // Create bitmap for tracking initialized buckets
-        let bitmap_size = MAX_BUCKETS.div_ceil(64);
-        let mut buckets_initialized = Vec::with_capacity(bitmap_size);
-        for _ in 0..bitmap_size {
-            buckets_initialized.push(AtomicUsize::new(0));
-        }
-
-        // Mark bucket 0 as initialized
-        buckets_initialized[0].store(1, Ordering::Relaxed);
-
-        assert_eq!(
-            sentinel_vec.len(),
-            MAX_BUCKETS,
-            "Sentinel table size mismatch"
-        );
-        assert_eq!(
-            buckets_initialized.len(),
-            bitmap_size,
-            "Bitmap size mismatch"
-        );
+        let mut sentinel_table = Vec::with_capacity(MAX_BUCKETS);
+        sentinel_table.push(AtomicPtr::new(root));
+        sentinel_table.resize_with(MAX_BUCKETS, AtomicPtr::default);
 
         SplitOrderedHashMap {
             list,
-            size: AtomicUsize::new(0),
+            size: AtomicIsize::new(0),
             bucket_size: AtomicUsize::new(initial_buckets),
-            sentinel_table: sentinel_vec,
-            buckets_initialized,
+            sentinel_table,
             hasher,
         }
     }
+}
 
+impl<K, V, G, S> SplitOrderedHashMap<K, V, G, S>
+where
+    K: Hash + Eq + Ord + Clone,
+    G: Guard,
+    S: BuildHasher,
+{
     fn hash_key(&self, key: &K) -> usize {
         self.hasher.hash_one(key) as usize
     }
@@ -347,159 +346,47 @@ where
         bucket & !highest_bit
     }
 
-    /// Lazily initializes a bucket's sentinel if not already present.
-    /// This is the key to the paper's approach - sentinels are added on-demand
-    /// as the table grows, without moving existing items.
-    fn initialize_bucket(&self, bucket: usize) {
-        // Check if we can support this bucket
-        if bucket >= self.sentinel_table.len() {
-            panic!(
-                "Bucket {} exceeds maximum table size {}",
-                bucket,
-                self.sentinel_table.len()
-            );
+    /// Get or publish the permanent sentinel for this bucket.
+    ///
+    /// # Safety
+    /// The caller must hold the list's read guard during traversal.
+    unsafe fn get_bucket_sentinel(
+        &self,
+        bucket: usize,
+    ) -> *mut SortedListNode<SplitOrderedEntry<K, V>> {
+        let slot = &self.sentinel_table[bucket];
+        let cached = slot.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
         }
 
-        // Atomically try to claim initialization rights for this bucket
-        let word_idx = bucket / 64;
-        let bit_idx = bucket % 64;
-
-        if word_idx >= self.buckets_initialized.len() {
-            panic!("Bucket {} exceeds bitmap capacity", bucket);
-        }
-
-        // Try to set the initialization bit atomically
-        loop {
-            let old_word = self.buckets_initialized[word_idx].load(Ordering::Acquire);
-            if (old_word & (1 << bit_idx)) != 0 {
-                // Already initialized/initializing by another thread
-                // Wait for the pointer to be stored
-                loop {
-                    let ptr = self.sentinel_table[bucket].load(Ordering::Acquire);
-                    if !ptr.is_null() {
-                        return; // Initialization complete
-                    }
-                    std::hint::spin_loop();
-                }
-            }
-
-            let new_word = old_word | (1 << bit_idx);
-            if self.buckets_initialized[word_idx]
-                .compare_exchange_weak(old_word, new_word, Ordering::Release, Ordering::Acquire)
-                .is_ok()
-            {
-                // We won the race to initialize this bucket
-                break;
-            }
-            // Lost the race, loop to check if now initialized
-        }
-
-        // Now only this thread will initialize the bucket
-
-        // Recursively ensure parent bucket is initialized first
+        // Slot zero is populated during construction. Each parent clears one set bit.
         let parent = Self::get_parent_bucket(bucket);
-        if parent != bucket {
-            self.initialize_bucket(parent);
-        }
-
-        // Get parent sentinel pointer - wait for it if being initialized by another thread
-        let parent_ptr = if bucket == 0 {
-            // Bucket 0 is always pre-initialized
-            self.sentinel_table[0].load(Ordering::Acquire)
-        } else {
-            // Wait for parent initialization to complete
-            loop {
-                let ptr = self.sentinel_table[parent].load(Ordering::Acquire);
-                if !ptr.is_null() {
-                    break ptr;
-                }
-                // Parent is being initialized by another thread
-                std::hint::spin_loop();
-            }
-        };
-
-        // Insert sentinel into the list
-        let sentinel = SplitOrderedEntry::new_sentinel(bucket);
+        // SAFETY: the caller's pin also covers initialization of the parent.
+        let parent_ptr = unsafe { self.get_bucket_sentinel(parent) };
         let parent_pos = ListNodePosition::from_node(parent_ptr);
-
-        // SAFETY: caller holds a pinned guard (called from insert/remove/find/update
-        // which are called from MapCollection methods that pin the guard).
-        // insert_from_internal returns None if already exists, that's ok
-        let _ = unsafe {
+        // SAFETY: the parent belongs to this list and traversal is pinned.
+        let pos = unsafe {
             self.list
-                .insert_from_internal(sentinel.clone(), Some(&parent_pos))
+                .insert_from_internal(SplitOrderedEntry::new_sentinel(bucket), Some(&parent_pos))
+                .unwrap_or_else(|| {
+                    let sentinel = SplitOrderedEntry::new_sentinel(bucket);
+                    self.list
+                        .find_from_internal(Some(&parent_pos), &sentinel, true)
+                        .expect("a duplicate bucket sentinel stays in the list")
+                })
         };
-
-        // Find the sentinel (whether we inserted it or another thread did)
-        // SAFETY: guard pinned by caller.
-        let loc = unsafe {
-            self.list
-                .find_from_internal(Some(&parent_pos), &sentinel, true)
-        };
-
-        // Store the sentinel pointer for O(1) future access
-        match loc {
-            Some(pos) => self.sentinel_table[bucket].store(pos.node_ptr(), Ordering::Release),
-            None => panic!("Failed to find sentinel {} after insertion attempt", bucket),
-        }
+        // List insertion enforces uniqueness and sentinels are never removed.
+        // Every contender publishes the same pointer, even if the inserter paused.
+        let node = pos.node_ptr();
+        slot.store(node, Ordering::Release);
+        node
     }
 
-    /// Gets a bucket's sentinel pointer directly from the table (O(1) lookup).
-    fn get_bucket_sentinel_direct(
-        &self,
-        bucket: usize,
-    ) -> Option<*mut SortedListNode<SplitOrderedEntry<K, V>>> {
-        if bucket >= self.sentinel_table.len() {
-            return None;
-        }
-
-        let ptr = self.sentinel_table[bucket].load(Ordering::Acquire);
-        if ptr.is_null() { None } else { Some(ptr) }
-    }
-
-    /// Gets the sentinel node for a bucket, initializing it lazily if necessary.
-    /// This implements the paper's lazy initialization strategy.
-    fn get_bucket_sentinel(
-        &self,
-        bucket: usize,
-    ) -> Option<*mut SortedListNode<SplitOrderedEntry<K, V>>> {
-        // First try direct lookup - O(1)
-        if let Some(ptr) = self.get_bucket_sentinel_direct(bucket) {
-            return Some(ptr);
-        }
-
-        // Not initialized, do it now (lazily)
-        self.initialize_bucket(bucket);
-
-        // Now it should be there
-        self.get_bucket_sentinel_direct(bucket)
-    }
-
-    /// Doubles the number of buckets.
-    /// Following the paper: we don't move items or replace tables, just increase
-    /// the logical bucket count. New sentinels are initialized lazily as needed.
-    fn resize(&self) {
-        let old_size = self.bucket_size.load(Ordering::Acquire);
-        let new_size = old_size * 2;
-
-        // Ensure new_size doesn't exceed our pre-allocated table
-        if new_size > self.sentinel_table.len() {
-            return; // Cannot resize beyond table capacity
-        }
-
-        self.bucket_size
-            .compare_exchange(
-                old_size,
-                new_size.min(self.sentinel_table.len()), // Cap at table size
-                Ordering::Release,
-                Ordering::Relaxed,
-            )
-            .ok();
-    }
-
-    /// Returns the number of key-value pairs in the map.
+    /// Returns the number of key-value pairs. The count is exact once inserts
+    /// and removals finish. During a mutation it may lag behind the list.
     pub fn len(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+        self.size.load(Ordering::Relaxed).max(0) as usize
     }
 
     /// Returns true if the map is empty.
@@ -538,7 +425,6 @@ where
 impl<K, V, G, S> MapCollectionInternal<K, V> for SplitOrderedHashMap<K, V, G, S>
 where
     K: Hash + Eq + Ord + Clone,
-    V: Clone,
     G: Guard,
     S: BuildHasher,
 {
@@ -546,17 +432,20 @@ where
     type Node = SortedListNode<SplitOrderedEntry<K, V>>;
 
     fn guard(&self) -> &G {
-        self.list.guard()
+        // The map's reclamation guard is the one stored in its inner list —
+        // every deferral of this map already goes through that instance.
+        SortedCollectionInternal::guard(&self.list)
     }
 
-    fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
+    unsafe fn insert_internal(&self, key: K, value: V) -> Option<*mut Self::Node> {
         let hash = self.hash_key(&key);
         let bucket_size = self.bucket_size.load(Ordering::Acquire);
         let bucket = hash % bucket_size;
 
-        let sentinel_ptr = self.get_bucket_sentinel(bucket)?;
+        // SAFETY: the map operation holds the list's read guard.
+        let sentinel_ptr = unsafe { self.get_bucket_sentinel(bucket) };
         let sentinel_pos = ListNodePosition::from_node(sentinel_ptr);
-        let new_entry = SplitOrderedEntry::new_regular(hash, key.clone(), value);
+        let new_entry = SplitOrderedEntry::new_regular(hash, key, value);
 
         // Try to insert - returns position if successful
         // SAFETY: guard pinned by caller (MapCollection::insert).
@@ -564,13 +453,15 @@ where
             self.list
                 .insert_from_internal(new_entry, Some(&sentinel_pos))
         } {
-            // wrapping_add: size counter can temporarily wrap due to concurrent
-            // remove executing between list insert and this fetch_add.
-            // The counter self-corrects; wrapping matches atomic semantics.
-            let size = self.size.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-
-            if (size / bucket_size) >= MAX_LOAD {
-                self.resize();
+            let size = self.size.fetch_add(1, Ordering::Relaxed) + 1;
+            if bucket_size < MAX_BUCKETS && size >= (bucket_size * MAX_LOAD) as isize {
+                // Another inserter may already have grown this generation.
+                let _ = self.bucket_size.compare_exchange(
+                    bucket_size,
+                    bucket_size * 2,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
             }
             return Some(pos.node_ptr());
         }
@@ -579,11 +470,12 @@ where
         None
     }
 
-    fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn remove_internal(&self, key: &K) -> Option<*mut Self::Node> {
         let hash = self.hash_key(key);
         let bucket = hash % self.bucket_size.load(Ordering::Acquire);
 
-        let sentinel_ptr = self.get_bucket_sentinel(bucket)?;
+        // SAFETY: the map operation holds the list's read guard.
+        let sentinel_ptr = unsafe { self.get_bucket_sentinel(bucket) };
         let sentinel_pos = ListNodePosition::from_node(sentinel_ptr);
 
         let search_entry = SplitOrderedEntry::new_search(hash, key.clone());
@@ -600,11 +492,12 @@ where
         }
     }
 
-    fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
+    unsafe fn find_internal(&self, key: &K) -> Option<*mut Self::Node> {
         let hash = self.hash_key(key);
         let bucket = hash % self.bucket_size.load(Ordering::Acquire);
 
-        let sentinel_ptr = self.get_bucket_sentinel(bucket)?;
+        // SAFETY: the map operation holds the list's read guard.
+        let sentinel_ptr = unsafe { self.get_bucket_sentinel(bucket) };
         let sentinel_pos = ListNodePosition::from_node(sentinel_ptr);
 
         let search_entry = SplitOrderedEntry::new_search(hash, key.clone());
@@ -617,7 +510,7 @@ where
         }
     }
 
-    fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
+    unsafe fn apply_on_internal<F, R>(&self, node: *mut Self::Node, f: F) -> Option<R>
     where
         F: FnOnce(&K, &V) -> R,
     {
@@ -627,10 +520,11 @@ where
 
         let node = MarkedPtr::unmask(node);
 
-        // SAFETY: `node` was obtained from `find_internal` which returns a pointer into
-        // the SortedList. The pointer is valid because the epoch guard (pinned by the
-        // caller via `find_and_apply`) prevents deallocation while we hold a reference.
-        // `MarkedPtr::unmask` above strips any mark bits, yielding a properly aligned pointer.
+        // SAFETY: the caller guarantees `node` came from this collection and is used
+        // under the same continuous pin that produced the pointer. That pin protects
+        // nodes returned by insert, find, or remove while their key/value is borrowed.
+        // `MarkedPtr::unmask` above strips any mark bits, yielding a properly aligned
+        // pointer.
         unsafe {
             let entry = CollectionNode::key(&*node);
             match &entry.kind {
@@ -644,12 +538,11 @@ where
         }
     }
 
-    fn update_internal(&self, key: K, value: V) -> bool {
+    unsafe fn update_internal(&self, key: K, value: V) -> bool {
         let hash = self.hash_key(&key);
         let bucket = hash % self.bucket_size.load(Ordering::Acquire);
-        let Some(sentinel_ptr) = self.get_bucket_sentinel(bucket) else {
-            return false;
-        };
+        // SAFETY: the map operation holds the list's read guard.
+        let sentinel_ptr = unsafe { self.get_bucket_sentinel(bucket) };
         let sentinel_pos = ListNodePosition::from_node(sentinel_ptr);
         let entry = SplitOrderedEntry::new_regular(hash, key, value);
         // SAFETY: guard pinned by caller (MapCollection::update). The replaced node is
@@ -660,7 +553,7 @@ where
         }
     }
 
-    fn len_internal(&self) -> usize {
+    unsafe fn len_internal(&self) -> usize {
         self.len()
     }
 }
@@ -668,19 +561,148 @@ where
 impl<K, V, G, S> MapCollection<K, V> for SplitOrderedHashMap<K, V, G, S>
 where
     K: Hash + Eq + Ord + Clone,
-    V: Clone,
     G: Guard,
     S: BuildHasher,
 {
+    fn contains(&self, key: &K) -> bool {
+        facade::contains::<Self, K, V>(self, key)
+    }
+
+    fn insert(&self, key: K, value: V) -> bool {
+        facade::insert::<Self, K, V>(self, key, value)
+    }
+
+    fn find_and_apply<F, R>(&self, key: &K, f: F) -> Option<R>
+    where
+        F: FnOnce(&K, &V) -> R,
+    {
+        facade::find_and_apply::<Self, K, V, F, R>(self, key, f)
+    }
+
+    fn remove(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
+        let _guard = self.guard().pin();
+        // SAFETY: guard pinned above. The inner SortedList backend owns
+        // retirement, and the returned node remains valid under this pin.
+        let node = unsafe { MapCollectionInternal::remove_internal(self, key) }?;
+        // SAFETY: `node` came from this collection and remains guard-protected.
+        unsafe { MapCollectionInternal::apply_on_internal(self, node, |_, value| value.clone()) }
+    }
+
+    fn update(&self, key: K, value: V) -> bool {
+        facade::update::<Self, K, V>(self, key, value)
+    }
+
+    fn len(&self) -> usize {
+        SplitOrderedHashMap::len(self)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_structures::SortedCollection;
     use crate::guard::DeferredGuard;
     use std::{sync::Arc, thread};
 
     type DeferredHashMap<K, V> = SplitOrderedHashMap<K, V, DeferredGuard>;
+
+    #[test]
+    fn accepts_non_clone_values_and_moves_the_inserted_key() {
+        struct Payload(u32);
+
+        let map = DeferredHashMap::<String, Payload>::new();
+        let key = String::from("payload");
+        let original_buffer = key.as_ptr();
+        assert!(map.insert(key, Payload(1)));
+
+        let lookup = String::from("payload");
+        assert_eq!(
+            map.find_and_apply(&lookup, |key, value| (key.as_ptr(), value.0)),
+            Some((original_buffer, 1))
+        );
+        assert!(map.update(lookup.clone(), Payload(2)));
+        assert_eq!(map.find_and_apply(&lookup, |_, value| value.0), Some(2));
+    }
+
+    #[test]
+    fn constructor_bounds_bucket_count_before_rounding() {
+        for (requested, expected) in [(0, 1), (3, 4), (32, 32), (usize::MAX, MAX_BUCKETS)] {
+            let map = DeferredHashMap::with_hasher_and_capacity(RandomState::new(), requested);
+            assert_eq!(map.bucket_size.load(Ordering::Relaxed), expected);
+            assert!(map.insert(123, 456));
+            assert_eq!(map.get(&123), Some(456));
+        }
+    }
+
+    #[test]
+    fn lookup_publishes_an_already_linked_sentinel() {
+        let map =
+            DeferredHashMap::<usize, usize>::with_hasher_and_capacity(RandomState::new(), 128);
+        SortedCollectionInternal::guard(&map.list).pin();
+        for bucket in [31, 32, 63, 64, 65] {
+            // Simulate an initializer paused between linking the sentinel and
+            // storing the pointer in the table. The caller below must finish alone.
+            // SAFETY: the list is pinned throughout and the sentinel stays linked.
+            let pos = unsafe {
+                map.list
+                    .insert_from_internal(SplitOrderedEntry::new_sentinel(bucket), None)
+            }
+            .unwrap();
+            assert!(map.sentinel_table[bucket].load(Ordering::Acquire).is_null());
+            // SAFETY: covered by the same pin.
+            assert_eq!(unsafe { map.get_bucket_sentinel(bucket) }, pos.node_ptr());
+            assert_eq!(
+                map.sentinel_table[bucket].load(Ordering::Acquire),
+                pos.node_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn keys_remain_reachable_after_growth_from_requested_capacity_three() {
+        use std::hash::{BuildHasherDefault, Hasher};
+
+        #[derive(Default)]
+        struct HashFour;
+        impl Hasher for HashFour {
+            fn finish(&self) -> u64 {
+                4
+            }
+            fn write(&mut self, _: &[u8]) {}
+        }
+
+        let map = SplitOrderedHashMap::<usize, usize, DeferredGuard, _>::with_hasher_and_capacity(
+            BuildHasherDefault::<HashFour>::default(),
+            3,
+        );
+        for key in 0..16 {
+            assert!(map.insert(key, key));
+        }
+        for key in 0..16 {
+            assert!(map.contains(&key));
+            assert!(!map.insert(key, 42));
+            assert!(map.update(key, 42));
+            assert_eq!(map.remove(&key), Some(42));
+        }
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn removal_can_be_counted_before_the_matching_insertion() {
+        let map = DeferredHashMap::new();
+        // Pause the insertion after publication but before it increments size.
+        let entry = SplitOrderedEntry::new_regular(map.hash_key(&7), 7, 9);
+        assert!(map.list.insert(entry));
+        assert_eq!(map.remove(&7), Some(9));
+        assert_eq!(map.len(), 0);
+        map.size.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(map.len(), 0);
+        assert!(map.insert(8, 10));
+        assert_eq!(map.len(), 1);
+    }
 
     #[test]
     fn test_basic_operations() {
@@ -975,5 +997,285 @@ mod tests {
         // Should not panic or hang — verify structural integrity
         let len = map.len();
         assert!(len <= num_keys, "len {} should be <= {}", len, num_keys);
+    }
+
+    #[test]
+    fn test_contended_remove_and_update_stay_within_bucket_sentinel() {
+        // Regression test: when `SortedList::unlink_marked_node` hits CAS
+        // contention on `original_pred`, `SplitOrderedHashMap::remove` and
+        // `update` must restart from the bucket sentinel (O(bucket)) instead of
+        // rescanning from the global HEAD (O(total entries)).
+        //
+        // Proof mechanism: place a marked decoy node in bucket 0 (front of the
+        // backing list) and run a contended remove & update in bucket 1 (second
+        // half of the split-ordered list). Because `unlink_marked_node` help-snips
+        // any marked node it crosses, leaving the bucket-0 decoy untouched proves
+        // recovery started at bucket 1's sentinel rather than global HEAD.
+        use std::cell::RefCell;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Clone, Default)]
+        struct IdentityBuildHasher;
+        struct IdentityHasher(u64);
+
+        impl Hasher for IdentityHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, _bytes: &[u8]) {
+                unreachable!("only write_usize is used");
+            }
+            fn write_usize(&mut self, i: usize) {
+                self.0 = i as u64;
+            }
+        }
+
+        impl BuildHasher for IdentityBuildHasher {
+            type Hasher = IdentityHasher;
+            fn build_hasher(&self) -> Self::Hasher {
+                IdentityHasher(0)
+            }
+        }
+
+        thread_local! {
+            static ON_EQ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Clone, Debug, Eq, Ord, PartialOrd)]
+        struct HookKey(usize);
+
+        impl Hash for HookKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                state.write_usize(self.0);
+            }
+        }
+
+        impl PartialEq for HookKey {
+            fn eq(&self, other: &Self) -> bool {
+                let matched = self.0 == other.0;
+                if matched && let Some(hook) = ON_EQ_HOOK.with(|slot| slot.borrow_mut().take()) {
+                    hook();
+                }
+                matched
+            }
+        }
+
+        let map: Arc<SplitOrderedHashMap<HookKey, usize, DeferredGuard, IdentityBuildHasher>> =
+            Arc::new(SplitOrderedHashMap::with_hasher(IdentityBuildHasher));
+
+        // Bucket 0 (reverse_bits(0) == 0): decoy key 0 at the front of the list.
+        // Bucket 1 (hash % 16 == 1): split-order is sentinel(1) < 1 < 33 < 17
+        // because reverse_bits(1) < reverse_bits(33) < reverse_bits(17).
+        assert!(map.insert(HookKey(0), 0));
+        assert!(map.insert(HookKey(17), 170));
+
+        SortedCollectionInternal::guard(&map.list).pin();
+        // SAFETY: single-threaded test; DeferredGuard defers frees until drop.
+        let (bucket0_sentinel, decoy_node, bucket1_sentinel) = unsafe {
+            let s0 = map.get_bucket_sentinel(0);
+            let s1 = map.get_bucket_sentinel(1);
+            let decoy = (*s0).test_get_next();
+            assert!(!decoy.is_null());
+            // Mark decoy in bucket 0 without unlinking it.
+            (*decoy).test_mark_delete();
+            (s0, decoy, s1)
+        };
+
+        // 1. Contended `update` in bucket 1: on the `curr.key() == key` check,
+        //    insert key 33 (reverse_bits(33) < reverse_bits(17)) between bucket-1
+        //    sentinel (`original_pred`) and key 17, forcing `unlink_marked_node`'s
+        //    fast-path CAS to fail and enter recovery.
+        let old_node_17 = unsafe { (*bucket1_sentinel).test_get_next() };
+        assert!(!old_node_17.is_null());
+        let upd_hook_fired = Arc::new(AtomicBool::new(false));
+        let upd_hook_fired_clone = Arc::clone(&upd_hook_fired);
+        let m_hook = Arc::clone(&map);
+        ON_EQ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                upd_hook_fired_clone.store(true, Ordering::Relaxed);
+                assert!(m_hook.insert(HookKey(33), 330));
+            }));
+        });
+        assert!(map.update(HookKey(17), 171));
+        assert!(
+            upd_hook_fired.load(Ordering::Relaxed),
+            "contended update hook must fire to invalidate original_pred"
+        );
+        // Check raw list links BEFORE any public lookup:
+        // - bucket-0 decoy untouched (recovery stayed within bucket 1),
+        // - bucket1_sentinel -> node_33 -> new_node_17 (proving `original_pred`
+        //   changed from `old_node_17` to `node_33` and recovery unlinked
+        //   `old_node_17` past `node_33`).
+        // SAFETY: single-threaded test; nodes are kept live by DeferredGuard.
+        let (node_33, new_node_17) = unsafe {
+            assert_eq!(
+                (*bucket0_sentinel).test_get_next(),
+                decoy_node,
+                "contended update in bucket 1 must recover from bucket 1 sentinel, not global HEAD"
+            );
+            let n33 = (*bucket1_sentinel).test_get_next();
+            assert!(!n33.is_null() && !std::ptr::eq(n33, old_node_17));
+            assert_eq!(MapNode::key(&*n33), &HookKey(33));
+            let n17 = (*n33).test_get_next();
+            assert!(!n17.is_null() && !std::ptr::eq(n17, old_node_17));
+            assert_eq!(MapNode::key(&*n17), &HookKey(17));
+            (n33, n17)
+        };
+        assert_eq!(map.get(&HookKey(17)), Some(171));
+        assert_eq!(map.get(&HookKey(33)), Some(330));
+
+        // 2. Contended `remove` in bucket 1: insert key 1
+        //    (reverse_bits(1) < reverse_bits(33)) between bucket-1 sentinel and
+        //    key 33, forcing `remove`'s `unlink_marked_node` into recovery.
+        let rem_hook_fired = Arc::new(AtomicBool::new(false));
+        let rem_hook_fired_clone = Arc::clone(&rem_hook_fired);
+        let m_hook2 = Arc::clone(&map);
+        ON_EQ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                rem_hook_fired_clone.store(true, Ordering::Relaxed);
+                assert!(m_hook2.insert(HookKey(1), 10));
+            }));
+        });
+        assert_eq!(map.remove(&HookKey(33)), Some(330));
+        assert!(
+            rem_hook_fired.load(Ordering::Relaxed),
+            "contended remove hook must fire to invalidate original_pred"
+        );
+        // Check raw list links BEFORE any public lookup:
+        // - bucket-0 decoy still untouched,
+        // - bucket1_sentinel -> node_1 -> new_node_17 (proving recovery walked
+        //   past `node_1` and unlinked `node_33`).
+        // SAFETY: single-threaded test; nodes are kept live by DeferredGuard.
+        unsafe {
+            assert_eq!(
+                (*bucket0_sentinel).test_get_next(),
+                decoy_node,
+                "contended remove in bucket 1 must recover from bucket 1 sentinel, not global HEAD"
+            );
+            let n1 = (*bucket1_sentinel).test_get_next();
+            assert!(!n1.is_null() && !std::ptr::eq(n1, node_33));
+            assert_eq!(MapNode::key(&*n1), &HookKey(1));
+            assert_eq!(
+                (*n1).test_get_next(),
+                new_node_17,
+                "recovery must unlink node 33 directly behind newly inserted node 1"
+            );
+        }
+        assert!(!map.contains(&HookKey(33)));
+        assert_eq!(map.get(&HookKey(1)), Some(10));
+
+        // Clean up the bucket-0 decoy so `SortedList::drop` sees no marked nodes.
+        assert!(!map.contains(&HookKey(0)));
+        // SAFETY: `contains(&HookKey(0))` snipped `decoy_node` from bucket 0.
+        unsafe {
+            assert_ne!((*bucket0_sentinel).test_get_next(), decoy_node);
+            CollectionNode::dealloc_ptr(decoy_node);
+        }
+    }
+
+    #[test]
+    fn test_concurrent_lazy_sentinel_initialization_after_growth() {
+        // Multi-threaded regression test (w-82f4a5d1a4cc): many threads race to
+        // initialize uninitialized bucket sentinels right after table growth.
+        // Verifies that each initialized bucket slot holds one unique sentinel
+        // (no duplicate sentinels in the backing SortedList) and zero keys are lost.
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let map: Arc<DeferredHashMap<usize, usize>> = Arc::new(
+            DeferredHashMap::with_hasher_and_capacity(RandomState::new(), 4),
+        );
+
+        // Seed enough keys to trigger growth while leaving most upper buckets
+        // uninitialized until the barrier releases.
+        let seed_keys = 128usize;
+        for k in 0..seed_keys {
+            assert!(map.insert(k, k * 10));
+        }
+        let buckets_after_seed = map.bucket_size.load(Ordering::Acquire);
+        assert!(
+            buckets_after_seed > 4,
+            "map must have grown past initial capacity 4 (got {buckets_after_seed})"
+        );
+
+        let num_threads = 8usize;
+        let keys_per_thread = 128usize;
+        let barrier = Arc::new(Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+
+        for tid in 0..num_threads {
+            let map = Arc::clone(&map);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                // Hammer overlapping uninitialized bucket lookups and disjoint inserts
+                // simultaneously across all threads.
+                for i in 0..keys_per_thread {
+                    let probe = seed_keys + ((i * 7 + tid) % (num_threads * keys_per_thread));
+                    let _ = map.get(&probe);
+                    let key = seed_keys + tid * keys_per_thread + i;
+                    assert!(map.insert(key, key * 10), "unique key {key} must insert");
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("sentinel-race worker panicked");
+        }
+
+        // Verify every seeded and concurrently inserted key is present with exact value.
+        let total_keys = seed_keys + num_threads * keys_per_thread;
+        assert_eq!(map.len(), total_keys);
+        for k in 0..total_keys {
+            assert_eq!(map.get(&k), Some(k * 10), "missing or corrupted key {k}");
+        }
+
+        // Verify sentinel uniqueness: every initialized slot in `sentinel_table`
+        // must point to a distinct sentinel node matching its bucket's split key,
+        // and the backing list must contain no duplicate sentinels.
+        let bucket_count = map.bucket_size.load(Ordering::Acquire);
+        let mut table_ptrs = HashSet::new();
+        for (bucket, slot) in map.sentinel_table.iter().enumerate().take(bucket_count) {
+            let ptr = slot.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                assert!(
+                    table_ptrs.insert(ptr as usize),
+                    "duplicate sentinel pointer published across bucket slots"
+                );
+                // SAFETY: DeferredGuard keeps all sentinel nodes alive until map drop.
+                let entry = unsafe { CollectionNode::key(&*ptr) };
+                match entry.kind {
+                    EntryKind::Sentinel { bucket: b } => {
+                        assert_eq!(
+                            b, bucket,
+                            "bucket {bucket} slot holds sentinel for bucket {b}"
+                        );
+                    }
+                    EntryKind::Regular { .. } => {
+                        panic!("bucket {bucket} slot must hold a sentinel");
+                    }
+                }
+                assert_eq!(
+                    entry.split_key,
+                    SplitOrderedEntry::<usize, usize>::reverse_bits(bucket) & !1,
+                    "bucket {bucket} sentinel has wrong split_key"
+                );
+            }
+        }
+
+        let mut list_sentinels = HashSet::new();
+        for item in map.list.iter() {
+            if let EntryKind::Sentinel { bucket } = item.kind {
+                assert!(
+                    list_sentinels.insert(bucket),
+                    "duplicate sentinel for bucket {bucket} found in backing SortedList",
+                );
+            }
+        }
+        assert!(
+            list_sentinels.len() >= table_ptrs.len(),
+            "every published sentinel slot must appear in the backing list"
+        );
     }
 }

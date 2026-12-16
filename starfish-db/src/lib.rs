@@ -1,12 +1,11 @@
 //! # starfish-db
 //!
-//! Transactional database with integrated stream processing, built on the starfish async runtime.
+//! Planned assembly crate for a transactional database with stream processing.
+//! The crate does not yet expose a database API or re-export its components.
 //!
-//! This crate composes several component crates:
-//! - `starfish-storage` - Complete storage engine: WAL, transactions, MVCC, buffer pool, pages, indexes
-//! - `starfish-stream` - Kafka-compatible protocol, stream semantics on top of storage
-//! - `starfish-wal-server` - Distributed WAL servers with Paxos (for disaggregated mode)
-//! - `starfish-query` - SQL parsing & execution (future)
+//! `starfish-storage` defines the ordered `VersionIndex` interface and entry types.
+//! Its bounded MVCC visibility model runs only in tests. The storage engine,
+//! stream protocol, distributed WAL servers and query layer are planned.
 //!
 //! See README.md for full architecture documentation.
 

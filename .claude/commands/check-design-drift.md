@@ -2,7 +2,7 @@ Check for drift between design docs and implementation. Do NOT modify any files 
 
 ## Step 1: Load design docs
 
-Read `docs/DESIGN-INDEX.md` to get the list of design documents (skip bug trackers and references).
+Read `docs/DESIGN-INDEX.md` to get the list of design documents; skip its reference sections.
 
 ## Step 2: Analyze each design doc
 

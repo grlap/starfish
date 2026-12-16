@@ -1,0 +1,8 @@
+[package]
+name = "starfish-streaming"
+version = "0.1.0"
+edition = "2024"
+description = "Transactional queues with SQL-queryable processed state for Starfish"
+publish = false
+
+[dependencies]

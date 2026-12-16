@@ -60,7 +60,7 @@ impl EpochAlloc {
         use std::mem::align_of;
 
         // DeferredAllocation requires 8-byte alignment (contains a pointer).
-        const MIN_ALLOC_ALIGN: usize = align_of::<crate::epoch::DeferredAllocation>();
+        const MIN_ALLOC_ALIGN: usize = align_of::<crate::deferred::DeferredAllocation>();
 
         let size = layout.size().max(MIN_ALLOC_SIZE);
         let align = layout.align().max(MIN_ALLOC_ALIGN);

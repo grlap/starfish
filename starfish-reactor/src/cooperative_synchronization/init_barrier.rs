@@ -14,6 +14,7 @@ use starfish_core::preemptive_synchronization::countdown_event::CountdownEvent;
 /// `guard().ready()` to signal completion and synchronize. If a thread
 /// panics, the guard's `Drop` completes the remaining steps so no
 /// thread hangs.
+#[derive(Clone)]
 pub(crate) struct InitBarrier {
     countdown: Arc<CountdownEvent>,
     barrier: Arc<Barrier>,
@@ -34,7 +35,7 @@ impl InitBarrier {
             countdown: Arc::clone(&self.countdown),
             barrier: Arc::clone(&self.barrier),
             signaled: false,
-            synchronized: false,
+            barrier_entered: false,
         }
     }
 
@@ -49,18 +50,25 @@ pub(crate) struct InitBarrierGuard {
     countdown: Arc<CountdownEvent>,
     barrier: Arc<Barrier>,
     signaled: bool,
-    synchronized: bool,
+    barrier_entered: bool,
 }
 
 impl InitBarrierGuard {
     /// Signal that this thread's initialization is complete, then wait
     /// for all threads and the main thread to synchronize.
     pub(crate) fn ready(&mut self) {
+        self.synchronize(|| {});
+    }
+
+    fn synchronize(&mut self, after_barrier: impl FnOnce()) {
         self.countdown.signal();
         self.signaled = true;
         self.countdown.wait();
+        // Set before entering the non-panicking Barrier::wait call. If code
+        // after the wait unwinds, Drop must not enter the next generation.
+        self.barrier_entered = true;
         self.barrier.wait();
-        self.synchronized = true;
+        after_barrier();
     }
 }
 
@@ -69,9 +77,34 @@ impl Drop for InitBarrierGuard {
         if !self.signaled {
             self.countdown.signal();
         }
-        if !self.synchronized {
+        if !self.barrier_entered {
             self.countdown.wait();
+            self.barrier_entered = true;
             self.barrier.wait();
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::thread;
+
+    use super::InitBarrier;
+
+    #[test]
+    fn unwind_after_barrier_release_does_not_enter_next_generation() {
+        let barrier = InitBarrier::new(1);
+        let worker_barrier = barrier.clone();
+        let worker = thread::spawn(move || {
+            catch_unwind(AssertUnwindSafe(|| {
+                let mut guard = worker_barrier.guard();
+                guard.synchronize(|| panic!("after barrier release"));
+            }))
+            .is_err()
+        });
+
+        barrier.wait();
+        assert!(worker.join().unwrap());
     }
 }

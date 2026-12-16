@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Mutex;
 
-use super::Guard;
+use super::{Guard, ReclaimPanics};
 
 /// A simple guard that defers all node destruction until the guard is dropped.
 ///
@@ -36,6 +36,17 @@ struct DeferredNode {
 unsafe impl Send for DeferredNode {}
 
 impl DeferredGuard {
+    /// Count retirements of a specific allocation before the guard frees it.
+    #[cfg(test)]
+    pub(crate) fn deferred_count<N>(&self, ptr: *mut N) -> usize {
+        self.deferred
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.ptr == ptr.cast())
+            .count()
+    }
+
     /// Create a new deferred guard.
     pub fn new() -> Self {
         DeferredGuard {
@@ -82,14 +93,25 @@ impl Drop for DeferredGuard {
             panic!("Found {} duplicate pointer(s) in deferred list", dup_count);
         }
 
+        let mut panics = ReclaimPanics::new();
         for node in nodes.drain(..) {
-            // SAFETY: Each pointer was registered exactly once via `defer_destroy`, guaranteed
-            // by the runtime duplicate check above (which panics before reaching this loop).
-            // The `dealloc` function matches the original type via the transmute at registration.
-            unsafe {
-                (node.dealloc)(node.ptr);
-            }
+            panics.run(|| {
+                // SAFETY: Each pointer was registered exactly once via
+                // `defer_destroy`, guaranteed by the runtime duplicate check
+                // above. The `dealloc` function matches the original type via
+                // the transmute at registration.
+                unsafe {
+                    (node.dealloc)(node.ptr);
+                }
+            });
         }
+
+        // During normal cleanup, finish every deferred callback before
+        // propagating the first panic. If this Drop already runs during an
+        // unwind, ReclaimPanics reports the first callback panic and aborts
+        // immediately; the process must not continue in a potentially corrupt
+        // state or run further user destructors.
+        panics.finish();
     }
 }
 
@@ -117,6 +139,10 @@ impl<T> Deref for DeferredRef<'_, T> {
     }
 }
 
+// SAFETY: the list owns this guard and drains its private queue on drop.
+// The list's own Send and Sync bounds also cover the queued payloads.
+unsafe impl<T> super::Reclaims<T> for DeferredGuard {}
+
 impl Guard for DeferredGuard {
     type GuardedRef<'a, T: 'a> = DeferredRef<'a, T>;
 
@@ -124,8 +150,10 @@ impl Guard for DeferredGuard {
     /// until the collection's stored guard drops.
     type ReadGuard = ();
 
-    fn pin() -> Self::ReadGuard {
-        // No-op for DeferredGuard - protection is provided by the stored guard
+    fn pin(&self) -> Self::ReadGuard {
+        // No-op for DeferredGuard - protection is provided by the stored
+        // guard; the instance context is unused because this strategy has no
+        // per-domain state.
     }
 
     fn repin(_: &mut Self::ReadGuard) {
@@ -142,6 +170,9 @@ impl Guard for DeferredGuard {
             }
         }
 
+        // Per the Guard contract, `dealloc` is TLS-independent and may unwind;
+        // DeferredGuard invokes every queued callback before propagating the
+        // first panic from whichever thread eventually drops the stored guard.
         let node = DeferredNode {
             ptr: node as *mut (),
             // SAFETY: `*mut N` and `*mut ()` have the same size and ABI (both are thin
@@ -154,15 +185,24 @@ impl Guard for DeferredGuard {
         self.deferred.lock().unwrap().push(node);
     }
 
-    unsafe fn make_ref<'a, T: 'a>(ptr: *const T) -> Self::GuardedRef<'a, T> {
-        // SAFETY: Caller guarantees ptr is valid for lifetime 'a.
+    unsafe fn make_ref<'a, T: 'a>(&self, ptr: *const T) -> Self::GuardedRef<'a, T> {
+        // SAFETY: The caller's active read guard represents the collection guard
+        // that defers destruction until after `'a`, or the caller otherwise
+        // guarantees that `ptr` remains valid for `'a`. The instance context
+        // is unused: protection comes from the stored guard's lifetime.
         DeferredRef::new(unsafe { &*ptr })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering as CmpOrdering;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::data_structures::{SortedCollection, SortedList};
 
     #[test]
     fn test_deferred_guard_basic() {
@@ -187,12 +227,13 @@ mod tests {
     #[test]
     fn test_deferred_ref() {
         let value = 42;
-        DeferredGuard::pin(); // ReadGuard is ()
+        let guard = DeferredGuard::default();
+        guard.pin(); // ReadGuard is a no-op () for this strategy
 
-        // SAFETY: `&value` is a valid reference on the stack and remains live for the
-        // duration of this block, satisfying `make_ref`'s lifetime requirement.
+        // SAFETY: the no-op read guard is active, and `value` remains live for the
+        // full lifetime of the returned reference.
         unsafe {
-            let guarded = DeferredGuard::make_ref(&value);
+            let guarded = guard.make_ref(&value);
             assert_eq!(*guarded, 42);
         }
     }
@@ -218,5 +259,176 @@ mod tests {
     #[test]
     fn test_repin_is_noop() {
         DeferredGuard::repin(&mut ());
+    }
+
+    #[test]
+    fn panicking_deallocator_does_not_skip_later_callbacks() {
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe fn destroy_then_panic(node: *mut u64) {
+            // SAFETY: The test transfers this Box exactly once.
+            unsafe { drop(Box::from_raw(node)) };
+            panic!("expected destructor panic");
+        }
+
+        unsafe fn destroy_and_count(node: *mut u64) {
+            // SAFETY: The test transfers this Box exactly once.
+            unsafe { drop(Box::from_raw(node)) };
+            DESTROYED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        DESTROYED.store(0, Ordering::SeqCst);
+        let guard = DeferredGuard::default();
+        // SAFETY: Both pointers are unique Box allocations transferred to the
+        // guard, and each callback reconstructs its matching Box exactly once.
+        unsafe {
+            guard.defer_destroy(Box::into_raw(Box::new(1)), destroy_then_panic);
+            guard.defer_destroy(Box::into_raw(Box::new(2)), destroy_and_count);
+        }
+
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(guard)));
+        assert!(panic.is_err(), "the first deallocator panic must propagate");
+        assert_eq!(
+            DESTROYED.load(Ordering::SeqCst),
+            1,
+            "later deferred callbacks must still run"
+        );
+    }
+
+    #[test]
+    fn panicking_deallocator_during_unwind_aborts() {
+        const CHILD_ENV: &str = "STARFISH_RECLAMATION_PANIC_DURING_UNWIND_CHILD";
+        const TEST_NAME: &str =
+            "guard::deferred_guard::tests::panicking_deallocator_during_unwind_aborts";
+        const FIRST_CALLBACK_MARKER: &str = "first reclamation callback ran";
+        const LATER_CALLBACK_MARKER: &str = "later reclamation callback ran";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().expect("test executable must exist"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("during-unwind reclamation child must start");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert!(
+                !output.status.success(),
+                "during-unwind reclamation child unexpectedly survived\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stderr.contains(FIRST_CALLBACK_MARKER),
+                "first callback did not run before abort\nstderr:\n{stderr}"
+            );
+            assert!(
+                stderr.contains(
+                    "reclamation callback panicked during unwind; aborting: expected destructor panic"
+                ),
+                "missing fail-fast reclamation diagnostic\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains(LATER_CALLBACK_MARKER),
+                "later callback ran after the fail-fast boundary\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        unsafe fn destroy_then_panic(node: *mut u64) {
+            // SAFETY: The test transfers this Box exactly once.
+            unsafe { drop(Box::from_raw(node)) };
+            eprintln!("{FIRST_CALLBACK_MARKER}");
+            panic!("expected destructor panic");
+        }
+
+        unsafe fn destroy_later(node: *mut u64) {
+            // SAFETY: The test transfers this Box exactly once.
+            unsafe { drop(Box::from_raw(node)) };
+            eprintln!("{LATER_CALLBACK_MARKER}");
+        }
+
+        struct DropGuard(Option<DeferredGuard>);
+
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                drop(self.0.take());
+            }
+        }
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let guard = DeferredGuard::default();
+            // SAFETY: Both pointers are unique Box allocations transferred to
+            // their matching callbacks exactly once. The first callback aborts
+            // before the second callback can run during the outer unwind.
+            unsafe {
+                guard.defer_destroy(Box::into_raw(Box::new(1)), destroy_then_panic);
+                guard.defer_destroy(Box::into_raw(Box::new(2)), destroy_later);
+            }
+            let _drop_during_unwind = DropGuard(Some(guard));
+            panic!("outer panic");
+        }));
+
+        // This is reachable only if the fail-fast policy regresses. Let the
+        // child pass so the parent detects the unexpected successful exit.
+        assert!(panic.is_err(), "the original panic must still propagate");
+    }
+
+    #[test]
+    fn safe_collection_delete_allows_a_panicking_user_destructor() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        struct PanicKey {
+            id: u64,
+            panic_on_drop: bool,
+        }
+
+        impl PartialEq for PanicKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+
+        impl Eq for PanicKey {}
+
+        impl PartialOrd for PanicKey {
+            fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for PanicKey {
+            fn cmp(&self, other: &Self) -> CmpOrdering {
+                self.id.cmp(&other.id)
+            }
+        }
+
+        impl Drop for PanicKey {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+                if self.panic_on_drop {
+                    panic!("expected user destructor panic");
+                }
+            }
+        }
+
+        DROPS.store(0, Ordering::SeqCst);
+        let list: SortedList<PanicKey, DeferredGuard> = SortedList::new();
+        assert!(list.insert(PanicKey {
+            id: 1,
+            panic_on_drop: true,
+        }));
+        let query = PanicKey {
+            id: 1,
+            panic_on_drop: false,
+        };
+        assert!(list.delete(&query), "safe deletion must retire the node");
+        drop(query);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(list)));
+        assert!(panic.is_err(), "the user destructor panic must propagate");
+        assert_eq!(
+            DROPS.load(Ordering::SeqCst),
+            2,
+            "both the lookup key and retired collection value must be dropped"
+        );
     }
 }

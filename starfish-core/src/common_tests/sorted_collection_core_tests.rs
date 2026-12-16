@@ -95,53 +95,105 @@ where
     assert_eq!(missing, None);
 }
 
-/// Test concurrent mixed operations (insert, delete, contains)
+/// Every writer attempts every operation on every key in each round.
+/// Shuffling the Cartesian product prevents the key from selecting the
+/// operation. Per-thread counters keep accounting out of the shared hot path.
+pub(crate) fn shared_key_rounds<C: SortedCollection<i32> + Default + Sync>(
+    writers: usize,
+    readers: usize,
+    keys: usize,
+    rounds: usize,
+    duration: std::time::Duration,
+) {
+    let collection = C::default();
+    for key in (0..keys).step_by(2) {
+        assert!(collection.insert(key as i32));
+    }
+    let start = std::sync::Barrier::new(writers + readers);
+    let mut totals = vec![[0usize; 2]; keys];
+    // Keep the timed stress window, but require full rounds even if a
+    // worker is briefly descheduled after the common start.
+    let run = || {
+        start.wait();
+        let until = std::time::Instant::now() + duration;
+        (0..).take_while(move |&i| i < rounds || std::time::Instant::now() < until)
+    };
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let collection = &collection;
+        for worker in 0..writers {
+            handles.push(scope.spawn(move || {
+                let mut rng = fastrand::Rng::with_seed(0x5eed + worker as u64);
+                let mut ops: Vec<_> = (0..keys)
+                    .flat_map(|k| (0..5).map(move |op| (k, op)))
+                    .collect();
+                let mut counts = vec![[0usize; 2]; keys];
+                for _ in run() {
+                    rng.shuffle(&mut ops);
+                    for &(index, op) in &ops {
+                        let key = index as i32;
+                        match op {
+                            0 => counts[index][0] += usize::from(collection.insert(key)),
+                            1 => counts[index][1] += usize::from(collection.delete(&key)),
+                            2 => {
+                                collection.contains(&key);
+                            }
+                            3 => {
+                                if let Some(found) = collection.find(&key) {
+                                    assert_eq!(*found, key);
+                                }
+                            }
+                            // Set update is a presence check.
+                            _ => {
+                                collection.update(key);
+                            }
+                        }
+                    }
+                }
+                counts
+            }));
+        }
+        for _ in 0..readers {
+            scope.spawn(move || {
+                for _ in run() {
+                    for key in 0..keys as i32 {
+                        if let Some(found) = collection.find(&key) {
+                            assert_eq!(*found, key);
+                        }
+                    }
+                }
+            });
+        }
+        for handle in handles {
+            for (total, [ins, del]) in totals.iter_mut().zip(handle.join().unwrap()) {
+                total[0] += ins;
+                total[1] += del;
+            }
+        }
+    });
+
+    let mut expected = Vec::new();
+    for (key, [ins, del]) in totals.into_iter().enumerate() {
+        assert!(ins > 1 && del > 1, "no repeated churn on key {key}");
+        let present = collection.contains(&(key as i32));
+        assert_eq!(
+            usize::from(key % 2 == 0) + ins,
+            del + usize::from(present),
+            "key {key}"
+        );
+        if present {
+            expected.push(key as i32);
+        }
+    }
+    assert_eq!(collection.to_vec(), expected);
+    assert_eq!(collection.len(), expected.len());
+}
+
 pub fn test_concurrent_mixed_operations<C>()
 where
     C: SortedCollection<i32> + Default + Send + Sync + 'static,
 {
-    let collection = Arc::new(C::default());
-    let num_threads = 6;
-    let num_operations = 1000;
-
-    // Pre-populate
-    for i in 0..50 {
-        collection.insert(i * 3);
-    }
-
-    let handles: Vec<_> = (0..num_threads)
-        .map(|thread_id| {
-            let collection = Arc::clone(&collection);
-            thread::spawn(move || {
-                for i in 0..num_operations {
-                    let key = (thread_id * num_operations + i) % 500;
-
-                    match i % 5 {
-                        0 => {
-                            collection.insert(key);
-                        }
-                        1 => {
-                            collection.delete(&key);
-                        }
-                        2 => {
-                            collection.contains(&key);
-                        }
-                        3 => {
-                            let _ = collection.find(&key);
-                        }
-                        4 => {
-                            collection.update(key);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            })
-        })
-        .collect();
-
-    for handle in handles {
-        handle.join().unwrap();
-    }
+    shared_key_rounds::<C>(6, 0, 100, 8, std::time::Duration::ZERO);
 }
 
 /// Test remove returns value
@@ -535,6 +587,19 @@ where
     // Test to_vec convenience
     let all_values = collection.to_vec();
     assert_eq!(all_values, vec![10, 20, 30, 40, 50]);
+
+    let mut iter = collection.iter();
+    assert_eq!(iter.next().map(|item| *item), Some(10));
+    assert!(collection.delete(&20));
+    assert!(collection.insert(15));
+    assert!(collection.insert(25));
+    iter.repin();
+    assert_eq!(
+        iter.by_ref().map(|item| *item).collect::<Vec<_>>(),
+        [25, 30, 40, 50]
+    );
+    iter.repin();
+    assert!(iter.next().is_none());
 }
 
 /// Test range query operations
@@ -595,4 +660,13 @@ where
     range.repin();
     let tail: Vec<_> = range.map(|item| *item).collect();
     assert_eq!(tail, vec![31, 32, 33, 34]);
+
+    let mut range = collection.range(30..33);
+    assert_eq!(range.next().map(|item| *item), Some(30));
+    assert!(collection.delete(&31));
+    range.repin();
+    assert_eq!(range.next().map(|item| *item), Some(32));
+    assert!(range.next().is_none());
+    range.repin();
+    assert!(range.next().is_none());
 }

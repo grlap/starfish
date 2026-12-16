@@ -1,7 +1,12 @@
-use std::{future::Future, sync::Arc, thread};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{future::Future, thread};
 
+use starfish_core::preemptive_synchronization::countdown_event::CountdownEvent;
 use starfish_core::preemptive_synchronization::future_extension::FutureExtension;
-use starfish_reactor::coordinator::Coordinator;
+use starfish_reactor::cooperative_synchronization::lock::CooperativeFairLock;
+use starfish_reactor::coordinator::{CooperativeInitializer, Coordinator};
 use starfish_reactor::reactor::{Reactor, cooperative_yield};
 
 /// Tests the basic lifecycle of a Coordinator instance:
@@ -20,6 +25,368 @@ fn test_create_coordinator() {
     _ = coordinator.join_all();
 }
 
+#[test]
+fn zero_reactor_lifecycle_initializes_and_tears_down() {
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let uninit_count = Arc::new(AtomicUsize::new(0));
+    let observed_reactor_counts = Arc::new(Mutex::new(Vec::new()));
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(LifecycleInitializer {
+        init_count: Arc::clone(&init_count),
+        uninit_count: Arc::clone(&uninit_count),
+        observed_reactor_counts: Arc::clone(&observed_reactor_counts),
+    });
+
+    coordinator.initialize(0);
+    assert_eq!(coordinator.reactor_count(), 0);
+    coordinator.join_all().unwrap();
+
+    assert_eq!(init_count.load(Ordering::Relaxed), 1);
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 1);
+    assert_eq!(*observed_reactor_counts.lock().unwrap(), [0]);
+}
+
+struct LifecycleInitializer {
+    init_count: Arc<AtomicUsize>,
+    uninit_count: Arc<AtomicUsize>,
+    observed_reactor_counts: Arc<Mutex<Vec<usize>>>,
+}
+
+struct NoopInitializer;
+
+impl CooperativeInitializer for NoopInitializer {
+    fn init(&self, _: &Coordinator) {}
+
+    unsafe fn uninit(&self, _: &Coordinator) {}
+
+    unsafe fn init_reactor(&self, _: &Reactor) {}
+
+    unsafe fn uninit_reactor(&self, _: &Reactor) {}
+}
+
+impl CooperativeInitializer for LifecycleInitializer {
+    fn init(&self, _: &Coordinator) {
+        self.init_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe fn uninit(&self, coordinator: &Coordinator) {
+        self.observed_reactor_counts
+            .lock()
+            .unwrap()
+            .push(coordinator.reactor_count());
+        self.uninit_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe fn init_reactor(&self, _: &Reactor) {}
+
+    unsafe fn uninit_reactor(&self, _: &Reactor) {}
+}
+
+#[test]
+fn initializer_global_teardown_runs_once_after_reactors_are_dropped() {
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let uninit_count = Arc::new(AtomicUsize::new(0));
+    let observed_reactor_counts = Arc::new(Mutex::new(Vec::new()));
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(LifecycleInitializer {
+        init_count: Arc::clone(&init_count),
+        uninit_count: Arc::clone(&uninit_count),
+        observed_reactor_counts: Arc::clone(&observed_reactor_counts),
+    });
+
+    coordinator.join_all().unwrap();
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 0);
+
+    coordinator.initialize(1);
+    coordinator.join_all().unwrap();
+    assert_eq!(init_count.load(Ordering::Relaxed), 1);
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 1);
+    assert_eq!(*observed_reactor_counts.lock().unwrap(), [1]);
+
+    coordinator.join_all().unwrap();
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 1);
+
+    coordinator.initialize(2);
+    coordinator.join_all().unwrap();
+    assert_eq!(init_count.load(Ordering::Relaxed), 2);
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 2);
+    assert_eq!(*observed_reactor_counts.lock().unwrap(), [1, 2]);
+}
+
+#[test]
+fn active_lifecycle_rejects_initializer_registration() {
+    let mut coordinator = Coordinator::new();
+    coordinator.initialize(1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        coordinator.register_initializer(NoopInitializer);
+    }));
+    assert!(result.is_err());
+    coordinator.join_all().unwrap();
+}
+
+#[test]
+fn active_lifecycle_rejects_double_initialize() {
+    let mut coordinator = Coordinator::new();
+    coordinator.initialize(1);
+    let result = catch_unwind(AssertUnwindSafe(|| coordinator.initialize(1)));
+    assert!(result.is_err());
+    coordinator.join_all().unwrap();
+}
+
+#[test]
+fn thread_local_accessor_rejects_nested_active_coordinators() {
+    let mut first = Coordinator::new();
+    first.initialize(1);
+
+    let mut second = Coordinator::new();
+    let payload = catch_unwind(AssertUnwindSafe(|| second.initialize(1)))
+        .expect_err("a thread may not install a second active Coordinator lifecycle");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    assert!(message.contains("another Coordinator lifecycle is already active"));
+
+    first.join_all().unwrap();
+    second.initialize(1);
+    second.join_all().unwrap();
+}
+
+struct RecordingInitializer {
+    name: &'static str,
+    events: Arc<Mutex<Vec<String>>>,
+    panic_in_init: bool,
+    panic_in_init_reactor: bool,
+}
+
+impl RecordingInitializer {
+    fn record(&self, event: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{event}:{}", self.name));
+    }
+}
+
+impl CooperativeInitializer for RecordingInitializer {
+    fn init(&self, _: &Coordinator) {
+        self.record("init");
+        assert!(!self.panic_in_init, "initializer requested a panic");
+    }
+
+    unsafe fn uninit(&self, _: &Coordinator) {
+        self.record("uninit");
+    }
+
+    unsafe fn init_reactor(&self, _: &Reactor) {
+        self.record("init_reactor");
+        assert!(
+            !self.panic_in_init_reactor,
+            "reactor initializer requested a panic"
+        );
+    }
+
+    unsafe fn uninit_reactor(&self, _: &Reactor) {
+        self.record("uninit_reactor");
+    }
+}
+
+#[test]
+fn partial_global_initialization_unwinds_completed_prefix() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(RecordingInitializer {
+        name: "first",
+        events: Arc::clone(&events),
+        panic_in_init: false,
+        panic_in_init_reactor: false,
+    });
+    coordinator.register_initializer(RecordingInitializer {
+        name: "second",
+        events: Arc::clone(&events),
+        panic_in_init: true,
+        panic_in_init_reactor: false,
+    });
+
+    let result = catch_unwind(AssertUnwindSafe(|| coordinator.initialize(1)));
+    assert!(result.is_err());
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["init:first", "init:second", "uninit:first"]
+    );
+}
+
+#[test]
+fn initializer_teardown_runs_in_reverse_registration_order() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut coordinator = Coordinator::new();
+    for name in ["first", "second"] {
+        coordinator.register_initializer(RecordingInitializer {
+            name,
+            events: Arc::clone(&events),
+            panic_in_init: false,
+            panic_in_init_reactor: false,
+        });
+    }
+
+    coordinator.initialize(1);
+    coordinator.join_all().unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "init:first",
+            "init:second",
+            "init_reactor:first",
+            "init_reactor:second",
+            "uninit_reactor:second",
+            "uninit_reactor:first",
+            "uninit:second",
+            "uninit:first",
+        ]
+    );
+}
+
+#[test]
+fn partial_reactor_initialization_unwinds_completed_prefix() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(RecordingInitializer {
+        name: "first",
+        events: Arc::clone(&events),
+        panic_in_init: false,
+        panic_in_init_reactor: false,
+    });
+    coordinator.register_initializer(RecordingInitializer {
+        name: "second",
+        events: Arc::clone(&events),
+        panic_in_init: false,
+        panic_in_init_reactor: true,
+    });
+
+    // Two reactors exercises initialization fan-in and abort teardown. A
+    // worker failure must prevent initialize() from publishing an active
+    // lifecycle rather than leaving an open remote for a dead worker.
+    let payload = catch_unwind(AssertUnwindSafe(|| coordinator.initialize(2)))
+        .expect_err("per-reactor initialization failure must abort initialize");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    assert!(message.contains("reactor initializer requested a panic"));
+    assert_eq!(coordinator.reactor_count(), 0);
+    coordinator.join_all().unwrap();
+    let events = events.lock().unwrap();
+    for expected in ["init:first", "init:second", "uninit:second", "uninit:first"] {
+        assert_eq!(events.iter().filter(|event| *event == expected).count(), 1);
+    }
+    for expected in [
+        "init_reactor:first",
+        "init_reactor:second",
+        "uninit_reactor:first",
+    ] {
+        assert_eq!(events.iter().filter(|event| *event == expected).count(), 2);
+    }
+}
+
+#[test]
+fn dropping_active_coordinator_runs_full_teardown() {
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let uninit_count = Arc::new(AtomicUsize::new(0));
+    let observed_reactor_counts = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut coordinator = Coordinator::new();
+        coordinator.register_initializer(LifecycleInitializer {
+            init_count: Arc::clone(&init_count),
+            uninit_count: Arc::clone(&uninit_count),
+            observed_reactor_counts: Arc::clone(&observed_reactor_counts),
+        });
+        coordinator.initialize(2);
+    }
+
+    assert_eq!(init_count.load(Ordering::Relaxed), 1);
+    assert_eq!(uninit_count.load(Ordering::Relaxed), 1);
+    assert_eq!(*observed_reactor_counts.lock().unwrap(), [2]);
+}
+
+struct ReactorTeardownCounter(Arc<AtomicUsize>);
+
+impl CooperativeInitializer for ReactorTeardownCounter {
+    fn init(&self, _: &Coordinator) {}
+
+    unsafe fn uninit(&self, _: &Coordinator) {}
+
+    unsafe fn init_reactor(&self, _: &Reactor) {}
+
+    unsafe fn uninit_reactor(&self, _: &Reactor) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[test]
+fn reactor_panic_still_runs_per_reactor_teardown() {
+    let teardown_count = Arc::new(AtomicUsize::new(0));
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(ReactorTeardownCounter(Arc::clone(&teardown_count)));
+    coordinator.initialize(1);
+    let _panic_task = coordinator
+        .reactor_instance(0)
+        .spawn_external(async { panic!("intentional reactor panic") });
+
+    assert!(coordinator.join_all().is_err());
+    assert_eq!(teardown_count.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn retained_external_reactor_rejects_work_after_join() {
+    let mut coordinator = Coordinator::new();
+    coordinator.initialize(1);
+    let reactor = coordinator.reactor_instance(0);
+    coordinator.join_all().unwrap();
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        drop(reactor.spawn_external(async {}));
+    }));
+    assert!(result.is_err());
+}
+
+#[test]
+fn cross_reactor_terminal_cancellation_releases_parked_waiter() {
+    let blocker = CooperativeFairLock::new(());
+    let blocker_guard = blocker.try_acquire().unwrap();
+    let target_scheduled = Arc::new(CountdownEvent::new(1));
+    let mut coordinator = Coordinator::new();
+    coordinator.initialize(2);
+
+    let target = coordinator.reactor_instance(0);
+    let source = coordinator.reactor_instance(1);
+    let task_target_scheduled = Arc::clone(&target_scheduled);
+    let target_blocker = blocker.clone();
+    let completion = source.spawn_external(async move {
+        let target_completion = target.spawn_external(async move {
+            let _guard = target_blocker.acquire().await;
+            panic!("the terminally parked target must not acquire the blocker");
+        });
+        let _ = task_target_scheduled.signal();
+        target_completion.await;
+    });
+
+    target_scheduled.wait();
+    coordinator.join_all().unwrap();
+    drop(blocker_guard);
+
+    let payload = catch_unwind(AssertUnwindSafe(|| completion.unwrap_result()))
+        .expect_err("cross-reactor terminal cancellation must release the root waiter");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload");
+    assert!(message.contains("external reactor work was cancelled during shutdown"));
+}
+
 async fn compute(n: char) -> i32 {
     for i in 0..10 {
         println!("{:?}[.] {} {}", thread::current().id(), n, i);
@@ -31,8 +398,12 @@ async fn compute(n: char) -> i32 {
 }
 
 async fn compute_test() {
-    let result_future_1 = Reactor::local_instance().spawn_with_result(compute('A'));
-    let result_future_2 = Reactor::local_instance().spawn_with_result(compute('B'));
+    let (result_future_1, result_future_2) = Reactor::with_local(|reactor| {
+        (
+            reactor.spawn_with_result(compute('A')),
+            reactor.spawn_with_result(compute('B')),
+        )
+    });
 
     let result_1 = result_future_1.await;
     let result_2 = result_future_2.await;
@@ -102,11 +473,9 @@ fn fibonacci_spawn_external(n: u64) -> impl Future<Output = u64> + Send {
             0 => 1,
             1 => 1,
             n => {
-                let result_future_1 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_1 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external(n - 1));
-                let result_future_2 = Coordinator::instance()
-                    .reactor_instance(0)
+                let result_future_2 = Coordinator::reactor(0)
                     .spawn_external_with_result(fibonacci_spawn_external(n - 2));
 
                 let n_1 = Box::pin(result_future_1).await;
@@ -125,9 +494,7 @@ fn fibonacci_spawn_external_test() {
     let reactor = coordinator.reactor_instance(0);
 
     let result_wait = reactor.spawn_external_with_result(async {
-        Reactor::local_instance()
-            .spawn_with_result(fibonacci_spawn_external(20))
-            .await
+        Reactor::with_local(|reactor| reactor.spawn_with_result(fibonacci_spawn_external(20))).await
     });
 
     coordinator.join_all().unwrap();
@@ -202,14 +569,12 @@ fn chain_step(
         // Spawn continuation on the NEXT reactor (round-robin).
         //
         let next_reactor = (current_reactor + 1) % 4;
-        let handle = Coordinator::instance()
-            .reactor_instance(next_reactor)
-            .spawn_external_with_result(chain_step(
-                next_reactor,
-                remaining - 1,
-                completed,
-                done_event,
-            ));
+        let handle = Coordinator::reactor(next_reactor).spawn_external_with_result(chain_step(
+            next_reactor,
+            remaining - 1,
+            completed,
+            done_event,
+        ));
 
         // Wait for the continuation to complete (need Box::pin for recursive future).
         //

@@ -7,12 +7,12 @@ This document compares lock-free concurrent data structure implementations:
 | | **Starfish SkipList** | **Starfish SkipTrie** | **Starfish Y-fast Trie** | **Crossbeam SkipMap** |
 |---|---|---|---|---|
 | Crate | `starfish-core` | `starfish-core` | `starfish-core` | `crossbeam-skiplist` v0.1 |
-| Type | Set (`SkipList<T>`) | Set (`SkipTrie<T>`) | Map (`YFastTrie<K, V>`) | Map (`SkipMap<K, V>`) |
+| Type | Set or map (`Pair` or `MapEntry`) | Set or map (`Pair`) | Map (`YFastTrie<K, V>`) | Map (`SkipMap<K, V>`) |
 | Max levels | 32 | log(log(u)) ≈ 4-5 (truncated) | — (flat buckets) | 32 |
 | Probability | 0.5 | 0.5 | — | 0.5 |
 | Memory reclamation | crossbeam-epoch (shared) | crossbeam-epoch (shared) | Guard trait (epoch or deferred) | crossbeam-epoch |
 | Allocator | MiMalloc | MiMalloc | MiMalloc | MiMalloc |
-| Atomic update | UPDATE_MARK (single linearization point) | UPDATE_MARK (mark-then-insert via TruncatedSkipList) | CoW Vec CAS per bucket | Not supported (delete + insert) |
+| Map value change | Node replacement (`Pair`) or value CAS (`MapEntry`) | Node replacement (`Pair`) | CoW Vec CAS per bucket | Remove then insert (`SkipMap::insert`) |
 | Batch insert | Sorted hint optimization (~10-15%) | Via SortedCollection trait | — | Not supported |
 | Deletion protocol | Mark next[0], cooperative unlink | Harris-style mark top-down to next[0] | CoW Vec CAS (remove from sorted vec) | Mark next[0], cooperative unlink |
 | Recovery strategy | `recover_pred` (walk up preds array) | `recover_pred` (walk up preds array) | Retry outer loop on gen change | Restart from head |
@@ -21,11 +21,80 @@ This document compares lock-free concurrent data structure implementations:
 ### Key design differences
 
 - **Starfish SkipList** inlines the head sentinel into the struct, avoiding one heap allocation and one pointer indirection on every traversal.
-- **Starfish** uses `load_consume` on ARM (relaxed load + compiler fence) vs Acquire loads on x86, optimizing for hardware data-dependency ordering.
+- **Starfish SkipList** loads tower links with Acquire on every platform.
+  SkipTrie still uses `load_consume` (a relaxed load and compiler fence on ARM
+  and AArch64, Acquire elsewhere). The historical ARM results below predate the
+  SkipList change and do not measure its performance impact.
 - **Both SkipList implementations** use height clamping to prevent new nodes from being much taller than the current list, ensuring gradual height growth and consistent structure quality.
 - **Crossbeam** uses optimistic `search_bound` for lookups, tracking only a single `pred` pointer with no arrays. Starfish SkipList uses `search_key` for `contains()`, which tracks predecessors but skips successor tracking.
-- **Starfish SkipList and SkipTrie** support atomic in-place `update()` via UPDATE_MARK, avoiding the window where a key is temporarily missing during delete+insert. The protocol was ported from SkipList to SkipTrie's TruncatedSkipList.
-- **Starfish SkipTrie** is based on the SkipTrie data structure (Oshman & Shavit, PODC 2013). It combines a truncated skiplist (height = log(log(u)) ≈ 4-5 levels) with an x-fast trie for O(log log u) amortized predecessor queries. The x-fast trie uses order-preserving key bits (via `KeyBits` trait) and `find_lowest_ancestor` is wired into all search paths (insert, delete, find, update, predecessor). Prefix storage uses an open-addressing `PrefixTable` with a per-level `PrefixBitmap` for fast existence checks. SkipTrie beats Crossbeam under contention thanks to Harris-style deletion with cooperative unlinking, and on machines with sufficient cores (Ultra 9) beats Crossbeam in realistic workloads.
+- **Set membership and map updates** exercise different operations. The set API
+  `SortedCollection::update` checks whether the key exists. To change the payload
+  of an existing key, the value-update groups call `MapCollection::update`.
+- **Starfish SkipTrie** is based on the SkipTrie data structure (Oshman & Shavit, PODC 2013). It combines a truncated skiplist (height = log(log(u)) ≈ 4-5 levels) with an x-fast trie for O(log log u) amortized predecessor queries. The x-fast trie uses order-preserving key bits (via `KeyBits` trait) and `find_lowest_ancestor` is wired into all search paths (insert, delete, find, update, predecessor). Prefix storage uses an open-addressing `PrefixTable` with a per-level `PrefixBitmap` for fast existence checks.
+
+## Current workloads and archived names
+
+| Criterion group or suffix | Operation counted as one element |
+|---|---|
+| `*_churn_100_keys`, `sorted_shared_insert_remove` | One insert-if-absent or remove attempt, each with probability 1/2 |
+| `*_shared_mixed` | One insert-if-absent, membership check or remove attempt, each with probability 1/3 |
+| `list_sequential_value_update`, `list_partitioned_value_update` | One update, or one complete remove and reinsert in the separate `*_remove_insert` baseline |
+| `list_shared_value_update` | One update on a shared set of 50 keys, with 1,000 attempts per worker |
+| `list_shared_insert_update_remove` | One insert-if-absent, update-if-present or remove attempt, each with probability 1/3 over 64 shared keys |
+| `hash_map_*_value_update` | One update on a prepopulated key, with separate ranges per worker |
+| `shared_random_{pct}pct_value_updates` in `upsert_operations` | One read or write over 500,000 shared keys. The write probability is 1, 10, 50 or 100 percent |
+
+Mixed and churn groups, including `list_shared_insert_update_remove`, start
+with even keys present. Each worker draws the key
+and action independently, using a reproducible seed per logical iteration.
+All workers share the key range. The 100-key workload checks for repeated
+successful inserts and removes in a sequential replay before measurement.
+Crossbeam uses `get_or_insert` for insert-if-absent. Its separate
+`crossbeam_skipmap_replace` workload uses `insert` to replace a value, so
+readers can briefly observe a missing key.
+
+These groups reuse the collection across samples. Time includes operation
+generation and ends at the last worker's finish timestamp. Prepopulation,
+thread creation, first-pin warm-up and thread-local teardown are excluded.
+Throughput counts attempts, including misses. A partitioned list sweep
+visits 100 keys per worker, so 100 sweeps count as 10,000 operations per worker.
+
+### How to interpret races on the 64 shared keys
+
+`list_shared_insert_update_remove` starts with the 32 even keys present.
+Each worker makes 1,000 attempts on the same 64 keys. It draws the key and
+operation independently. All three backends use the same per-worker streams.
+Thread scheduling determines which attempts succeed. A duplicate insert,
+an update of a missing key and a remove that finds nothing each count as
+one attempt.
+
+Suppose one worker inserts `k` with value 1, a second updates it to 2 and
+a third removes it. All three can succeed even if the remover returns
+`Some(2)` before the inserter returns. In `SkipList<Pair>` both the original
+and replacement towers may still be under construction. `SkipList<MapEntry>`
+updates a value pointer in the original node. `SortedList<Pair>` replaces
+a node on a single level.
+
+Throughput alone cannot establish which interleaving occurred or whether
+the returned values were correct. See the [per-key outcomes](../../starfish-core/README.md#concurrent-operations-on-one-key),
+the [operation generator tests](../benches/workload_contracts.rs),
+the [concurrent history checker](../tests/list_map_history.rs) and the
+[tests that force removal during insertion and replacement](../tests/skip_list_map_reclamation.rs).
+
+### Reading older results
+
+- The earlier contention generator coupled key and action by parity. Inserts
+  and deletes targeted disjoint keys. Sections 6, 8, 11e and 12h cannot show
+  performance under sustained insert/delete churn. The mixes in sections
+  11d, 12e, 12g and 12k also differ from the current shared-key workloads.
+- Older set-based update groups could measure membership checks. The former
+  concurrent list group also counted each 100-key sweep as a single operation.
+  Keep those results separate from map value updates.
+- Starting with `6b1efeb`, `hash_map_benchmark` and `y_fast_trie_benchmark`
+  used `SkipList<MapEntry>` under the old `skip_list_pair` label. The corrected
+  ID is `skip_list_map_entry` and the matching `profile_hashmap` argument is
+  `skiplist-map-entry`. Earlier revisions used `Pair` in these comparisons.
+  The list and upsert groups use `skip_list_pair` for actual `Pair` maps.
 
 ## How to run
 
@@ -51,13 +120,13 @@ See [profile.md](profile.md) for profiling binaries (samply, Instruments, perf, 
 | Machine 3 | Intel Core Ultra 9 285K | x86-64 | 24C / 24T | 64 GB | Windows 11 (10.0.26200) |
 | Machine 4 | Intel Xeon E3-1505M v6 @ 3.00GHz | x86-64 | 4C / 8T | 32 GB | Linux 6.17.4-76061704-generic |
 
-All machines: Rust 1.93.1 (2026-02-11), MiMalloc allocator.
+All machines (Sections 1–8, Section 9 Historical, and Sections 10–12): Rust 1.93.1 (2026-02-11), MiMalloc allocator. The current Section 9 YCSB tables list captured toolchain, crate-version, and allocator metadata per table (noting where a field was not recorded during capture).
 
 **Column convention:** M1 = Machine 1 (Xeon Gold), M2 = Machine 2 (Apple M1), M3 = Machine 3 (Ultra 9). Abbreviations: SL = SkipList, ST = SkipTrie, CB = Crossbeam SkipMap, SLP = SkipList\<Pair\>, HM = SplitOrderedHashMap, YFT = Y-fast Trie, TI = scc::TreeIndex.
 
 ---
 
-## Results
+## Archived results
 
 ### 1. Sequential insert scaling (ns/op)
 
@@ -128,13 +197,75 @@ Single-threaded, keys inserted in ascending order.
 
 ---
 
-### 9. Realistic concurrent workload (40 threads, 100K ops/thread)
+### 9. Realistic concurrent workload (`indexset_concurrent`)
 
-75% reader threads + 25% writer threads, keys partitioned by thread. All times in ms.
+`cargo bench --package starfish-crossbeam --bench indexset_concurrent`
 
-Note: Benchmarks now use dynamic thread counts (available cores). Data below was collected with the previous 40-thread configuration and will be updated on re-run.
+**Current benchmark methodology (YCSB-style shared keyspace, MiMalloc allocator):**
+- Uses `MiMalloc` (matching the other `starfish-crossbeam` benchmarks).
+- Lazily pre-populates a single shared `usize -> usize` map with `100,000` entries outside the timed window (so `--list` and filtered runs skip unselected setup).
+- Runs across `max_threads().max(2)` worker threads (`20,000` ops/thread per iteration) with deterministic per-`(logical_iter, tid)` RNG streams (independent of Criterion batch partitioning, sharing the same workload distribution and keeping churn near ~50% occupancy across warm-up and samples without replay drift). Each worker performs an untimed warm-up lookup before readiness (excluding first-pin TLS registration), starts via a single atomic release, and records its finish timestamp. Workers then wait unpinned until all peers finish, keeping thread-local epoch teardown outside the timed interval. Earlier captures allowed fast workers to exit during measurement.
+- Workloads:
+  1. **YCSB-B Uniform 95R/5U** — 95% `get` / 5% `update` over shared `0..100K`.
+  2. **YCSB-A Uniform 50R/50U** — 50% `get` / 50% `update` over shared `0..100K`.
+  3. **YCSB-A HotSpot-80/1 50R/50U** — 50% `get` / 50% `update` with 80% of operations hitting shared hot keys `0..1K`. The remaining 20% draw from `1K..100K`. Earlier captures drew the fallback from the full range, giving the hot keys an effective probability of 80.2%.
+  4. **Mixed Churn Shared 70R/15I/15D** — 70% `get` / 15% insert-if-absent / 15% `remove` over shared `0..200K` (pre-populated with `100K` even keys).
+- Contenders: `Starfish SkipList<MapEntry>` (lock-free value-CAS update), `Starfish SkipList<Pair>` (lock-free `UPDATE_MARK` forward-splice), `Crossbeam SkipMap` (`crossbeam-skiplist 0.1.3`; uses insert-if-absent `get_or_insert` in churn and remove+reinsert `insert` labeled `Crossbeam SkipMap (replace)` in update workloads since `SkipMap` lacks atomic in-place update), `scc::TreeIndex` (`scc 3.9.x`; per `scc 3.9.3` leaf implementation, `upsert_sync` atomically swaps the entry inside the leaf without exposing a missing key), and `SplitOrderedHashMap` (unordered hash baseline).
 
-**Machine 1 (Xeon Gold 6140, 72C/144T) — 40T:**
+**Machine 1 (4 × Intel Xeon Gold 6140, 4 NUMA nodes, 18C/36T per socket, 72C/144T total) — `MiMalloc` (crate `0.1`), `rustc 1.100.1`, `crossbeam-epoch 0.9.21`, `crossbeam-skiplist 0.1.3`, `scc 3.9.3`, commit `52255b5` (median ms / Melem/s):**
+
+*Single NUMA node, physical cores — 18T (`numactl --physcpubind=0-17 --membind=0`, 360K ops/iter):*
+
+| Workload | `SkipList<MapEntry>` | `SkipList<Pair>` | `Crossbeam SkipMap` | `scc::TreeIndex` | `SplitOrderedHashMap` |
+|---|---:|---:|---:|---:|---:|
+| YCSB-B Uniform 95R/5U | **6.13 ms** (58.8) | 7.91 ms (45.5) | 13.56 ms (26.6)\* | 7.88 ms (45.7) | 3.96 ms (91.0) |
+| YCSB-A Uniform 50R/50U | **8.31 ms** (43.3) | 11.57 ms (31.1) | 48.05 ms (7.5)\* | 10.15 ms (35.5) | 6.02 ms (59.8) |
+| YCSB-A HotSpot-80/1 50R/50U | **7.82 ms** (46.1) | 10.12 ms (35.6) | 47.78 ms (7.5)\* | 8.42 ms (42.8) | 8.04 ms (44.8) |
+| Mixed Churn Shared 70R/15I/15D | 15.48 ms (23.3) | 14.20 ms (25.4) | 15.51 ms (23.2) | **9.66 ms** (37.3) | 13.88 ms (25.9) |
+
+*Single NUMA node with SMT — 36T (`numactl --cpunodebind=0 --membind=0`, 720K ops/iter):*
+
+| Workload | `SkipList<MapEntry>` | `SkipList<Pair>` | `Crossbeam SkipMap` | `scc::TreeIndex` | `SplitOrderedHashMap` |
+|---|---:|---:|---:|---:|---:|
+| YCSB-B Uniform 95R/5U | **8.57 ms** (84.1) | 10.84 ms (66.4) | 18.65 ms (38.6)\* | 10.99 ms (65.5) | 5.17 ms (139.3) |
+| YCSB-A Uniform 50R/50U | **11.05 ms** (65.2) | 15.88 ms (45.3) | 65.28 ms (11.0)\* | 14.40 ms (50.0) | 8.65 ms (83.2) |
+| YCSB-A HotSpot-80/1 50R/50U | **10.44 ms** (69.0) | 15.14 ms (47.6) | 64.54 ms (11.2)\* | 12.34 ms (58.4) | 12.97 ms (55.5) |
+| Mixed Churn Shared 70R/15I/15D | 21.11 ms (34.1) | 18.61 ms (38.7) | 22.00 ms (32.7) | **13.47 ms** (53.5) | 16.33 ms (44.1) |
+
+*All 4 NUMA nodes (unpinned `0-143`) — 144T (2,880K ops/iter):*
+
+| Workload | `SkipList<MapEntry>` | `SkipList<Pair>` | `Crossbeam SkipMap` | `scc::TreeIndex` | `SplitOrderedHashMap` |
+|---|---:|---:|---:|---:|---:|
+| YCSB-B Uniform 95R/5U | **11.68 ms** (246.6) | 17.06 ms (168.8) | 108.01 ms (26.7)\* | TIMEOUT† | 10.34 ms (278.6) |
+| YCSB-A Uniform 50R/50U | **33.74 ms** (85.4) | 59.22 ms (48.6) | 430.51 ms (6.7)\* | TIMEOUT† | 93.38 ms (30.8) |
+| YCSB-A HotSpot-80/1 50R/50U | **35.96 ms** (80.1) | 77.99 ms (36.9) | 450.97 ms (6.4)\* | TIMEOUT† | 109.32 ms (26.3) |
+| Mixed Churn Shared 70R/15I/15D | 113.86 ms (25.3) | 99.29 ms (29.0) | 125.12 ms (23.0) | **16.04 ms** (179.6) | 112.60 ms (25.6) |
+
+**Machine 2 (Apple M1, ARM64, 4P+4E / 8T) — 8T (160K ops/iter, median ms / Melem/s; `MiMalloc 0.1.48`, `crossbeam-epoch 0.9.21`, `crossbeam-skiplist 0.1.3`, `scc 3.9.4`, commit `52255b5`, `rustc` version not recorded; host had background virtualization load >8 / ~90% of one core during capture):**
+
+| Workload | `SkipList<MapEntry>` | `SkipList<Pair>` | `Crossbeam SkipMap` | `scc::TreeIndex` | `SplitOrderedHashMap` |
+|---|---:|---:|---:|---:|---:|
+| YCSB-B Uniform 95R/5U | 6.44 ms (24.8) | 7.28 ms (22.0) | 9.29 ms (17.2)\* | **6.17 ms** (25.9) | 3.81 ms (42.0) |
+| YCSB-A Uniform 50R/50U | **8.57 ms** (18.7) | 10.56 ms (15.2) | 19.44 ms (8.2)\* | 8.63 ms (18.5) | 7.55 ms (21.2) |
+| YCSB-A HotSpot-80/1 50R/50U | **6.60 ms** (24.3) | 9.44 ms (16.9) | 19.20 ms (8.3)\* | 7.59 ms (21.1) | 6.37 ms (25.1) |
+| Mixed Churn Shared 70R/15I/15D | 10.35 ms (15.5) | **8.29 ms** (19.3) | 9.74 ms (16.4) | 12.42 ms (12.9) | 5.45 ms (29.4) |
+
+**Machine 3 (Intel Core Ultra 9 285K, 24C/24T) — 24T (480K ops/iter, median ms / Melem/s; collected with default system allocator before enabling `MiMalloc`, `crossbeam-epoch 0.9.21`, `crossbeam-skiplist 0.1.3`, `scc 3.9.3`, `rustc` version not recorded):**
+
+| Workload | `SkipList<MapEntry>` | `SkipList<Pair>` | `Crossbeam SkipMap` | `scc::TreeIndex` | `SplitOrderedHashMap` |
+|---|---:|---:|---:|---:|---:|
+| YCSB-B Uniform 95R/5U | **4.21 ms** (114.1) | 5.30 ms (90.5) | 10.01 ms (48.0)\* | 4.69 ms (102.3) | 2.51 ms (191.5) |
+| YCSB-A Uniform 50R/50U | **6.10 ms** (78.7) | 9.45 ms (50.8) | 38.37 ms (12.5)\* | 6.65 ms (72.2) | 6.47 ms (74.2) |
+| YCSB-A HotSpot-80/1 50R/50U | **5.62 ms** (85.5) | 9.57 ms (50.1) | 38.15 ms (12.6)\* | 5.70 ms (84.2) | 9.75 ms (49.2) |
+| Mixed Churn Shared 70R/15I/15D | 10.87 ms (44.2) | 9.56 ms (50.2) | 11.54 ms (41.6) | **6.63 ms** (72.4) | 8.95 ms (53.6) |
+
+**Bold** marks the fastest **ordered index** per row (`SplitOrderedHashMap` is shown as an unordered hash baseline). \* Update workloads use `Crossbeam SkipMap::insert` (remove+reinsert); churn uses insert-if-absent `SkipMap::get_or_insert`. † At 144T across all 4 NUMA sockets, `scc::TreeIndex` `upsert_sync` did not finish Criterion warm-up within 180 s on any of the three update workloads (while completing Mixed Churn at 179.6 Melem/s); pinning to a single NUMA node (18T / 36T) completed all 40/40 cases cleanly with zero timeouts (both thread count and cross-socket locality changed, so the root cause of the 144T stall is not attributed to a single factor). Machine 3's idle `MiMalloc` refresh remains pending.
+
+#### Historical (superseded): partitioned-key writer-ratio benchmark (40 threads, 100K ops/thread)
+
+> **Superseded:** The tables below were collected with the retired `indexset_concurrent` harness (75% reader threads + 25% writer threads, keys partitioned by thread, 1/10/30/50% write ratios, `scc 2.x`, including `SkipTrie` and `Y-fast Trie`, fixed 40 threads). All times in ms.
+
+**Machine 1 (Xeon Gold 6140, 72C/144T) — 40T (historical):**
 
 | Write% | SL | TI | CB | HM | YFT | ST |
 |---|---|---|---|---|---|---|
@@ -143,7 +274,7 @@ Note: Benchmarks now use dynamic thread counts (available cores). Data below was
 | 30% | 240.2 | 376.4 | 557.3 | 671.8 | 860.2 | 2846 |
 | 50% | 322.6 | 313.0 | 703.9 | 713.2 | 1443.1 | 3333 |
 
-**Machine 2 (Apple M1, 4P+4E/8T) — 40T:**
+**Machine 2 (Apple M1, 4P+4E/8T) — 40T (historical):**
 
 | Write% | SL | TI | CB | HM | YFT | ST |
 |---|---|---|---|---|---|---|
@@ -156,7 +287,7 @@ Note: Benchmarks now use dynamic thread counts (available cores). Data below was
 
 ### 10. Update operations (40 threads, 100K ops/thread, 500K elements, ms)
 
-Note: Benchmarks now use dynamic thread counts (available cores). Data below was collected with the previous 40-thread configuration and will be updated on re-run.
+These tables use the historical 40-thread configuration. The current `upsert_operations` uses a dynamic worker count and changes map values. The tables predate that workload.
 
 **Machine 1 (Xeon Gold 6140, 72C/144T) — 40T:**
 

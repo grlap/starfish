@@ -77,7 +77,12 @@ async fn recv_all(conn: &mut QuicConnection, sid: u64) -> Result<Vec<u8>, String
                 if fin {
                     return Ok(out);
                 }
-                conn.poll().await.map_err(|e| e.to_string())?;
+                // Drain already-buffered stream data before waiting for another
+                // datagram. Polling after every partial read can block until the
+                // idle timeout even though the rest of the stream is readable.
+                if n == 0 {
+                    conn.poll().await.map_err(|e| e.to_string())?;
+                }
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -118,7 +123,7 @@ async fn wait_for_tickets(conn: &mut QuicConnection, min_tickets: u32) -> Result
 #[test]
 fn listener_roundtrip_stream_data() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -171,7 +176,7 @@ fn listener_roundtrip_stream_data() {
 #[test]
 fn listener_ignores_bad_initial_and_accepts_next_client() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -205,7 +210,7 @@ fn listener_ignores_bad_initial_and_accepts_next_client() {
 #[test]
 fn endpoint_routes_connection_and_stream_data() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -233,7 +238,9 @@ fn endpoint_routes_connection_and_stream_data() {
                     if fin {
                         break;
                     }
-                    endpoint.drive().await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        endpoint.drive().await.map_err(|e| e.to_string())?;
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -277,7 +284,7 @@ fn endpoint_routes_connection_and_stream_data() {
 #[test]
 fn client_initiated_key_update_keeps_stream_traffic_flowing() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -363,7 +370,7 @@ fn client_initiated_key_update_keeps_stream_traffic_flowing() {
 #[test]
 fn resumed_connection_sends_and_accepts_zero_rtt_stream_data() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
     let server_config = server_config.enable_early_data();
@@ -496,7 +503,7 @@ fn resumed_connection_sends_and_accepts_zero_rtt_stream_data() {
 #[test]
 fn graceful_close_moves_peer_to_draining() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -540,7 +547,7 @@ fn graceful_close_moves_peer_to_draining() {
 #[test]
 fn multiple_bidirectional_streams_roundtrip() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
 
@@ -608,7 +615,7 @@ fn multiple_bidirectional_streams_roundtrip() {
 #[test]
 fn server_initiated_uni_stream_delivers_large_payload() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut reactor = Reactor::new();
+    let reactor = Reactor::new();
     let addr = next_addr();
     let (server_config, client_config) = make_configs();
     let payload = vec![0x5au8; 32 * 1024];
@@ -620,6 +627,8 @@ fn server_initiated_uni_stream_delivers_large_payload() {
             .map_err(|e| e.to_string())?;
         let mut conn = listener.accept().await.map_err(|e| e.to_string())?;
         let sid = conn.open_uni_stream().map_err(|e| e.to_string())?;
+        // Chunks intentionally exceed recv_all's scratch buffer so the client
+        // must drain multiple buffered reads before polling the connection.
         for chunk in server_payload.chunks(1024) {
             conn.stream_send(sid, chunk, false)
                 .map_err(|e| e.to_string())?;

@@ -47,5 +47,3 @@ Focus: Unsafe Rust correctness, undefined behavior, soundness.
 - Safe Rust code (no unsafe block = no concern for this reviewer)
 - Style or naming in unsafe blocks
 - Known accepted risks documented in MEMORY.md under "Not Real Concerns"
-- `Reactor::local_instance()`/`Coordinator::instance()` TLS raw-pointer lifetime widening, when guarded by documented thread-local preconditions and used only on initialized runtime threads
-- `Coordinator::reactor()` returning `ExternalReactor<'static>` as an accepted shutdown-scoped risk, **unless** a handle can outlive coordinator lifecycle or be used after `join_all()`

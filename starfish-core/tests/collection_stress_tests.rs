@@ -63,6 +63,16 @@ fn stress_linearizability<C: SortedCollection<i32> + Default + Send + Sync + 'st
 #[case::sorted_list(DeferredSortedList::default())]
 #[case::skip_list(DeferredSkipList::default())]
 #[case::skip_trie(DeferredSkipTrie::default())]
+fn stress_disjoint_keys<C: SortedCollection<i32> + Default + Send + Sync + 'static>(
+    #[case] _collection: C,
+) {
+    test_disjoint_key_visibility::<C>();
+}
+
+#[rstest]
+#[case::sorted_list(DeferredSortedList::default())]
+#[case::skip_list(DeferredSkipList::default())]
+#[case::skip_trie(DeferredSkipTrie::default())]
 fn stress_progress_guarantee<C: SortedCollection<i32> + Default + Send + Sync + 'static>(
     #[case] _collection: C,
 ) {
@@ -131,18 +141,6 @@ fn stress_focused_single_key_update<C: SortedCollection<i32> + Default + Send + 
     #[case] _collection: C,
 ) {
     test_focused_single_key_update::<C>();
-}
-
-#[rstest]
-#[case::sorted_list(DeferredSortedList::default())]
-#[case::skip_list(DeferredSkipList::default())]
-#[case::skip_trie(DeferredSkipTrie::default())]
-fn stress_concurrent_update_with_timeout<
-    C: SortedCollection<i32> + Default + Send + Sync + 'static,
->(
-    #[case] _collection: C,
-) {
-    test_concurrent_update_with_timeout::<C>();
 }
 
 #[rstest]

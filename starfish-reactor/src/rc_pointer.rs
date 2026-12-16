@@ -158,8 +158,12 @@ impl<T: ?Sized> ArcPointer<T> {
     }
 }
 
-unsafe impl<T: Send + Sync> Send for ArcPointer<T> {}
-unsafe impl<T: Send + Sync> Sync for ArcPointer<T> {}
+// SAFETY: ArcPointer shares only an atomic reference count and immutable
+// access to T. Moving or sharing it across threads is valid when the possibly
+// unsized pointee itself is both Send and Sync.
+unsafe impl<T: ?Sized + Send + Sync> Send for ArcPointer<T> {}
+// SAFETY: Same argument as Send; all shared ownership bookkeeping is atomic.
+unsafe impl<T: ?Sized + Send + Sync> Sync for ArcPointer<T> {}
 
 // Implement Deref to allow automatic dereferencing.
 //

@@ -4,10 +4,11 @@
 //! a collection), `SortedCollectionInternal` (crate-private low-level operations),
 //! and `SortedCollection` (the public safe API for lock-free sorted data structures).
 
+use crate::data_structures::map_entry::MapEntry;
 use crate::data_structures::ordered_iterator::OrderedIterator;
 use crate::guard::Guard;
 use std::marker::PhantomData;
-use std::ops::{Bound, Deref, RangeBounds};
+use std::ops::{Bound, RangeBounds};
 use std::ptr;
 
 pub trait CollectionNode<T> {
@@ -89,7 +90,8 @@ pub trait NodePosition<T> {
 /// # Safety
 ///
 /// All `unsafe` methods on this trait require the caller to have pinned a
-/// read guard (`Self::Guard::pin()`) that remains alive for the duration of
+/// read guard (pinned from the collection's stored guard via
+/// `self.guard().pin()`) that remains alive for the duration of
 /// the call **and** for as long as any returned raw pointers / positions are
 /// used. Calling these methods without a pinned guard can result in
 /// use-after-free when epoch-based reclamation is active.
@@ -108,6 +110,14 @@ pub trait SortedCollectionInternal<T: Eq + Ord> {
     type Node: CollectionNode<T>;
     type NodePosition: NodePosition<T, Node = Self::Node>;
 
+    /// The reclamation guard instance stored in this collection.
+    ///
+    /// Every pin, deferral, and guarded reference of this collection is
+    /// created through this instance, so they all share one reclamation
+    /// domain (relevant for domain-aware guards; global strategies ignore
+    /// the instance).
+    fn guard(&self) -> &Self::Guard;
+
     /// # Safety
     /// Caller must hold a pinned read guard for the duration of the call.
     unsafe fn insert_from_internal(
@@ -116,8 +126,16 @@ pub trait SortedCollectionInternal<T: Eq + Ord> {
         position: Option<&Self::NodePosition>,
     ) -> Option<Self::NodePosition>;
 
+    /// Remove a node and return its guard-protected position.
+    ///
+    /// The backend owns retirement: after a successful logical removal it must
+    /// schedule the node for destruction exactly once, at the point where the
+    /// backend can prove that the node is unreachable. The caller must never
+    /// retire the returned node.
+    ///
     /// # Safety
-    /// Caller must hold a pinned read guard for the duration of the call.
+    /// Caller must hold a pinned read guard for the duration of the call and for
+    /// as long as the returned position or node pointer is used.
     unsafe fn remove_from_internal(
         &self,
         position: Option<&Self::NodePosition>,
@@ -186,7 +204,7 @@ pub trait SortedCollectionInternal<T: Eq + Ord> {
         F: FnOnce(&T) -> R;
 
     /// Get the first data node (skips sentinel).
-    /// Returns None if the collection is empty.
+    /// With concurrent mutations the scan may miss a node inserted ahead of it.
     ///
     /// # Safety
     /// Caller must hold a pinned read guard for the duration of the call.
@@ -217,24 +235,21 @@ pub trait SortedCollectionInternal<T: Eq + Ord> {
         // SAFETY: caller holds pinned guard, forwarding precondition.
         unsafe { self.insert_from_internal(key, position) }
     }
-
-    /// Get the shared guard instance for this collection.
-    ///
-    /// The shared guard is used for deferred destruction of removed nodes.
-    /// All deleted nodes are deferred to this guard and freed when it drops
-    /// (when the collection is dropped).
-    ///
-    fn guard(&self) -> &Self::Guard;
 }
 
 /// Public safe API for sorted collections.
 ///
 /// All methods pin the guard internally, ensuring memory safety.
-/// Low-level operations are on the crate-private [`SortedCollectionInternal`] supertrait.
+/// Low-level operations are on the crate-private `SortedCollectionInternal` supertrait.
 ///
 /// # Type Parameters
 ///
 /// - `T`: The element type (must be `Eq + Ord`)
+///
+/// Element comparisons and destructors should complete without panicking.
+/// If a comparison unwinds during mutation, the change may already be visible
+/// and cleanup may be incomplete. If an element's destructor unwinds during
+/// collection teardown, the remaining elements may leak.
 ///
 /// # Design
 ///
@@ -251,8 +266,13 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     ///
     /// Returns `true` if the value was inserted, `false` if it already exists.
     ///
+    /// # Panics
+    ///
+    /// In `SkipList`, a comparison can panic while linking upper levels
+    /// after the element is visible at level zero. Unwinding finishes the
+    /// tower handoff and leaves the insertion in effect.
     fn insert(&self, key: T) -> bool {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         unsafe { self.insert_from_internal(key, None) }.is_some()
     }
@@ -261,59 +281,62 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     ///
     /// Returns `true` if the value was removed, `false` if not found.
     ///
+    /// # Panics
+    ///
+    /// A comparison in `SkipList` cleanup can panic after the element was
+    /// marked for deletion. Catching the panic does not undo the deletion.
     fn delete(&self, key: &T) -> bool {
-        let _guard = Self::Guard::pin();
-        // SAFETY: guard pinned above.
-        if let Some(pos) = unsafe { self.remove_from_internal(None, key) } {
-            // SAFETY: `remove_from_internal` logically unlinked this node from the collection,
-            // so no new traversals will reach it. The guard defers deallocation until no
-            // readers hold references, and `dealloc_ptr` matches the node's allocation method.
-            unsafe {
-                self.guard()
-                    .defer_destroy(pos.node_ptr(), Self::Node::dealloc_ptr);
-            }
-            true
-        } else {
-            false
-        }
+        let _guard = self.guard().pin();
+        // SAFETY: guard pinned above. The backend owns retirement.
+        unsafe { self.remove_from_internal(None, key) }.is_some()
     }
 
     /// Remove and return the value if it exists.
     ///
     /// Returns `Some(value)` if found and removed, `None` if not found.
     ///
+    /// # Panics
+    ///
+    /// In `SkipList`, the removal may already have taken effect when a
+    /// comparison during cleanup or a call to `Clone::clone` panics.
     fn remove(&self, key: &T) -> Option<T>
     where
         T: Clone,
     {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         let pos = unsafe { self.remove_from_internal(None, key) }?;
         let node_ptr = pos.node_ptr();
 
-        // Clone the value before scheduling destruction
-        // SAFETY: guard pinned above.
-        let data = unsafe { self.apply_on_internal(node_ptr, |entry| entry.clone()) };
-
-        // SAFETY: `remove_from_internal` logically unlinked this node, so it is unreachable
-        // by new traversals. The value was cloned above while the node was still valid.
-        // Deferred destruction ensures no concurrent readers are accessing the node.
-        unsafe {
-            self.guard()
-                .defer_destroy(node_ptr, Self::Node::dealloc_ptr);
-        }
-
-        data
+        // SAFETY: the backend owns retirement, while the pin above keeps the
+        // returned node valid through this clone.
+        unsafe { self.apply_on_internal(node_ptr, |entry| entry.clone()) }
     }
 
-    /// "Update" a value — for a set this is a **presence check**.
+    /// Check whether an equal element is present. The default implementation
+    /// used by `SkipList` never replaces the stored element.
     ///
-    /// A set has no value separate from its elements, so replacing an element with an
-    /// `Eq` element is observably a no-op; this returns whether the element is present.
-    /// (Key→value maps update via `MapCollection::update`: node-replacement
-    /// `update_internal` for `Pair` payloads, value-CAS for `MapEntry`.)
+    /// `Pair` and `MapEntry` compare by key only. A `true` result leaves
+    /// the stored value intact. Use `MapCollection::update` to change it.
+    ///
+    /// ```
+    /// use starfish_core::DeferredGuard;
+    /// use starfish_core::data_structures::{MapCollection, Pair, SkipList, SortedCollection};
+    ///
+    /// let map = SkipList::<Pair<i32, i32>, DeferredGuard>::new();
+    /// assert!(MapCollection::insert(&map, 7, 10));
+    /// assert!(SortedCollection::update(&map, Pair::new(7, 20)));
+    /// assert_eq!(MapCollection::get(&map, &7), Some(10));
+    /// assert!(MapCollection::update(&map, 7, 20));
+    /// assert_eq!(MapCollection::get(&map, &7), Some(20));
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Element comparison can panic during the lookup. The presence check
+    /// itself makes no change to membership or stored values.
     fn update(&self, new_value: T) -> bool {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above; `find_from_internal` requires it.
         unsafe { self.find_from_internal(None, &new_value, true).is_some() }
     }
@@ -321,7 +344,7 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     /// Check if a value exists in the collection.
     ///
     fn contains(&self, key: &T) -> bool {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         unsafe { self.find_from_internal(None, key, true) }.is_some()
     }
@@ -332,7 +355,7 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     /// the guard's memory reclamation strategy.
     ///
     fn find(&self, key: &T) -> Option<<Self::Guard as Guard>::GuardedRef<'_, T>> {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         let pos = unsafe { self.find_from_internal(None, key, true) }?;
 
@@ -341,8 +364,9 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
             unsafe { self.apply_on_internal(pos.node_ptr(), |entry| entry as *const T) }?;
 
         // SAFETY: The guard ensures the node is not reclaimed. `make_ref` wraps the
-        // pointer into a guard-protected reference.
-        unsafe { Some(Self::Guard::make_ref(data_ptr)) }
+        // pointer into a guard-protected reference; both pins come from this
+        // collection's stored guard, so they share one reclamation domain.
+        unsafe { Some(self.guard().make_ref(data_ptr)) }
     }
 
     /// Find a value and apply a function to it.
@@ -351,7 +375,7 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     where
         F: FnOnce(&T) -> R,
     {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         match unsafe { self.find_from_internal(None, key, true) } {
             // SAFETY: guard pinned above.
@@ -360,19 +384,22 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
         }
     }
 
-    /// Check if the collection is empty.
+    /// Returns whether the scan from the front found no live element.
     ///
+    /// The result is exact while the collection is stable. During concurrent
+    /// insertions and removals, the scan can return `true` even if at least one
+    /// element was present throughout the call.
     fn is_empty(&self) -> bool {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         // SAFETY: guard pinned above.
         unsafe { self.first_node_internal() }.is_none()
     }
 
     /// Returns an iterator over all elements in the collection.
     ///
-    /// The iterator returns zero-copy references (`CollectionRef`) that are valid
-    /// for the lifetime of the iterator. Values can be accessed without cloning,
-    /// or explicitly cloned when needed.
+    /// The iterator returns zero-copy guarded references. Each item owns its
+    /// reclamation protection, so it remains valid if it outlives the iterator.
+    /// Values can be accessed without cloning, or explicitly cloned when needed.
     ///
     /// # Example
     ///
@@ -437,8 +464,11 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
 
     /// Returns the number of elements in the collection.
     ///
+    /// The default implementation counts elements as it traverses them. If inserts
+    /// or removals overlap the traversal, the count can differ from the collection's
+    /// size at every instant during the call.
     fn len(&self) -> usize {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         let mut count = 0;
         // SAFETY: guard pinned above.
         let mut current = unsafe { self.first_node_internal() };
@@ -452,10 +482,9 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
 
     /// Insert multiple values in batch from an ordered iterator.
     ///
-    /// This uses position-based optimization: each insert uses the previous
-    /// insert position (with predecessors at all levels) as the starting point.
-    /// For ordered input, this gives O(1) amortized per insert since we only
-    /// traverse forward ~1 node per level.
+    /// The default implementation reuses the position of the last successful
+    /// insert. The cost depends on the backend and the existing keys between
+    /// successive inputs.
     ///
     /// Returns the number of elements successfully inserted (excludes duplicates).
     ///
@@ -463,7 +492,7 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
     where
         I: OrderedIterator<Item = T>,
     {
-        let _guard = Self::Guard::pin();
+        let _guard = self.guard().pin();
         let mut count = 0;
         let mut last_position: Option<Self::NodePosition> = None;
 
@@ -484,78 +513,86 @@ pub trait SortedCollection<T: Eq + Ord>: SortedCollectionInternal<T> {
 // Iterator Support
 // ============================================================================
 
-/// A zero-copy reference borrowed from a collection iterator.
+/// Find the first element satisfying the lower bound, under the caller's pin.
 ///
-/// This reference is protected by the iterator's guard and can be used
-/// without cloning the underlying data. Users can process the reference
-/// directly or clone it if they need to keep the value beyond iteration.
-///
-/// # Example
-///
-/// ```ignore
-/// for item_ref in collection.iter() {
-///     // Zero-copy access via Deref
-///     println!("{}", *item_ref);
-///
-///     // Clone the underlying value if needed
-///     if should_keep(&item_ref) {
-///         let owned = (*item_ref).clone();  // or item_ref.get().clone()
-///         saved_items.push(owned);
-///     }
-/// }
-/// ```
-pub struct CollectionRef<'a, T> {
-    reference: &'a T,
-}
-
-impl<'a, T> CollectionRef<'a, T> {
-    /// Create a new collection reference.
-    ///
-    /// # Safety
-    /// The reference must remain valid for lifetime 'a, which is
-    /// guaranteed by the iterator's guard.
-    unsafe fn new(reference: &'a T) -> Self {
-        CollectionRef { reference }
-    }
-
-    /// Get the inner reference.
-    pub fn get(&self) -> &T {
-        self.reference
-    }
-}
-
-impl<T> Deref for CollectionRef<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        self.reference
+/// # Safety
+/// Keep the collection pinned from before the call through the last use of the result.
+unsafe fn first_at_bound<T: Ord, C: SortedCollection<T>>(
+    collection: &C,
+    bound: Bound<&T>,
+) -> Option<*mut C::Node> {
+    // SAFETY: all nodes and positions below are obtained under the caller's pin.
+    unsafe {
+        let (key, inclusive) = match bound {
+            Bound::Unbounded => return collection.first_node_internal(),
+            Bound::Included(key) => (key, true),
+            Bound::Excluded(key) => (key, false),
+        };
+        if let Some(node) = collection
+            .find_from_internal(None, key, true)
+            .and_then(|p| p.node())
+        {
+            return if inclusive {
+                Some(node)
+            } else {
+                collection.next_node_internal(node)
+            };
+        }
+        let pred = collection
+            .find_from_internal(None, key, false)
+            .and_then(|p| p.node());
+        let mut candidate = match pred {
+            Some(node) => collection.next_node_internal(node),
+            None => collection.first_node_internal(),
+        };
+        // Some backends return no predecessor below the minimum or when a
+        // predecessor is concurrently deleted. Check the bound after that fallback.
+        while let Some(node) = candidate {
+            let candidate_key = (*node).key();
+            if (bound, Bound::Unbounded).contains(candidate_key) {
+                return Some(node);
+            }
+            candidate = collection.next_node_internal(node);
+        }
+        None
     }
 }
 
-impl<T: std::fmt::Display> std::fmt::Display for CollectionRef<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.reference)
-    }
-}
-
-impl<T: std::fmt::Debug> std::fmt::Debug for CollectionRef<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CollectionRef({:?})", self.reference)
+/// # Safety
+/// Any cached node must be an element protected by this collection's read guard.
+unsafe fn repin_cursor<T: Ord, C: SortedCollection<T>, F: FnOnce(&T) -> T>(
+    collection: &C,
+    guard: &mut <C::Guard as Guard>::ReadGuard,
+    cursor: &mut Option<*mut C::Node>,
+    make_search_key: F,
+) {
+    // Take the cursor before repinning: even if `make_search_key`, reclamation,
+    // or lookup panics, the iterator can never resume through a pointer from
+    // the previous pin.
+    let key = cursor.take().map(|node| {
+        // SAFETY: per this function's contract, `node` is a valid element node
+        // protected by `guard`, which is still pinned until `C::Guard::repin`
+        // below.
+        make_search_key(unsafe { (*node).key() })
+    });
+    C::Guard::repin(guard);
+    if let Some(key) = key {
+        // SAFETY: the refreshed guard protects this lookup and the new cursor.
+        *cursor = unsafe { first_at_bound(collection, Bound::Included(&key)) };
     }
 }
 
 /// Iterator over a sorted collection with guard protection.
 ///
-/// This iterator holds a read guard for the duration of iteration,
-/// ensuring memory safety. Returns zero-copy references that are valid
-/// for the lifetime of the iterator.
+/// This iterator holds a read guard for traversal and returns zero-copy
+/// [`Guard::GuardedRef`] values that each own independent reclamation
+/// protection. A yielded item may therefore safely outlive the iterator.
 ///
 /// For epoch-based guards, this pins the thread once for the entire iteration.
 /// For deferred guards, this is a no-op since the collection's guard provides protection.
 ///
 /// # Zero-Copy Design
 ///
-/// The iterator returns `CollectionRef<'a, T>` which borrows from the iterator.
 /// Users can access values without cloning, or explicitly clone when needed:
 ///
 /// ```ignore
@@ -582,7 +619,7 @@ where
 {
     /// Create a new iterator over the collection.
     pub fn new(collection: &'a C) -> Self {
-        let guard = C::Guard::pin();
+        let guard = collection.guard().pin();
         // SAFETY: guard pinned above and stored in Self for the iterator's lifetime.
         let first = unsafe { collection.first_node_internal() };
         Self {
@@ -593,20 +630,96 @@ where
         }
     }
 
-    /// Create an iterator starting from a specific node.
-    pub fn from_node(collection: &'a C, node: Option<*mut C::Node>) -> Self {
-        let guard = C::Guard::pin();
-        Self {
-            _guard: guard,
-            collection,
-            current_node: node,
-            _phantom: PhantomData,
-        }
+    /// Refresh the read guard and seek back to the next pending key using a
+    /// caller-provided key extractor.
+    ///
+    /// Because unpinning allows the pending node to be reclaimed before the new
+    /// pin is established, `make_search_key` runs while the old pin is still
+    /// active and must return an owned value comparing equal (under `Ord`) to
+    /// the pending element. If that key was removed, traversal resumes at the
+    /// first greater key found.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `make_search_key` returns a value that does not compare
+    /// [`Ordering::Equal`](core::cmp::Ordering::Equal) to the pending element
+    /// under `Ord`.
+    ///
+    /// Re-seek cost per call with a pending element: `O(log n)` on `SkipList`,
+    /// `O(log log u)` amortized on `SkipTrie`, and `O(n)` on `SortedList`.
+    pub fn repin_with<F>(&mut self, make_search_key: F)
+    where
+        F: FnOnce(&T) -> T,
+    {
+        // SAFETY: the iterator's guard protects its pending element.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                |pending| {
+                    let extracted = make_search_key(pending);
+                    assert_eq!(
+                        extracted.cmp(pending),
+                        core::cmp::Ordering::Equal,
+                        "repin_with extractor must return a key comparing equal (under Ord) to the pending element"
+                    );
+                    extracted
+                },
+            )
+        };
     }
 
-    /// Refresh the iterator's read guard without ending the traversal.
-    pub fn repin(&mut self) {
-        C::Guard::repin(&mut self._guard);
+    /// Refresh the read guard and seek back to the next pending key.
+    /// If that key was removed, traversal resumes at the first greater key found.
+    /// Each call with a pending element clones its key and performs a new lookup
+    /// (`O(log n)` on `SkipList`, `O(log log u)` amortized on `SkipTrie`, `O(n)`
+    /// on `SortedList`). For non-`Clone` elements, use [`Self::repin_with`] (or
+    /// [`Self::repin_key`] on `MapEntry<K, V>` collections).
+    pub fn repin(&mut self)
+    where
+        T: Clone,
+    {
+        // SAFETY: the iterator's guard protects its pending element; `Clone`
+        // preserves the key without a redundant `Ord` comparison.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                Clone::clone,
+            )
+        };
+    }
+}
+
+impl<'a, K, V, C> SortedCollectionIter<'a, MapEntry<K, V>, C>
+where
+    C: SortedCollection<MapEntry<K, V>>,
+    K: Ord + Clone,
+{
+    /// Refresh the read guard on a `MapEntry<K, V>` collection by cloning only
+    /// the key `K` (avoids allocating or cloning `V`; any heap allocation
+    /// depends on `K::clone`).
+    ///
+    /// Like [`SortedCollection::iter`], iteration is weakly consistent and
+    /// follows the backend's structural node-visibility rule rather than
+    /// `MapEntry` claim state (on `SkipList`, traversal and `repin_key` skip
+    /// nodes marked for deletion at selection time, while a node already cached
+    /// in the cursor under the current pin is yielded by `next()` without
+    /// rechecking concurrent claims or marks).
+    pub fn repin_key(&mut self) {
+        // SAFETY: the iterator's guard protects its pending element; `MapEntry`
+        // orders solely by key, so cloning `K` preserves `Ord` equality without
+        // a redundant comparison.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                |entry| MapEntry::search_key(entry.key().clone()),
+            )
+        };
     }
 }
 
@@ -615,20 +728,20 @@ where
     C: SortedCollection<T>,
     T: Eq + Ord + 'a,
 {
-    type Item = CollectionRef<'a, T>;
+    type Item = <C::Guard as Guard>::GuardedRef<'a, T>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.current_node?;
 
-        // SAFETY: `_guard: ReadGuard` is held for the iterator's lifetime, preventing
-        // node reclamation. `next_node_internal` and `(*node).key()` are safe to call
-        // because the guard is pinned and the collection is borrowed for 'a.
+        // SAFETY: `_guard: ReadGuard` keeps `node` alive while traversal advances and
+        // while `make_ref` establishes independent protection for the returned item.
+        // That overlap closes the handoff window: after `make_ref` returns, the item
+        // remains protected even if this iterator is immediately dropped.
         unsafe {
             // Get next node before returning current
             self.current_node = self.collection.next_node_internal(node);
 
-            // Return zero-copy reference protected by iterator's guard
-            Some(CollectionRef::new((*node).key()))
+            Some(self.collection.guard().make_ref((*node).key() as *const T))
         }
     }
 }
@@ -642,7 +755,8 @@ where
 /// This iterator is created by the `range()` method and supports all
 /// standard Rust range types (`a..b`, `a..=b`, `..b`, `a..`, etc.).
 ///
-/// Like `SortedCollectionIter`, this returns zero-copy `CollectionRef` values.
+/// Like [`SortedCollectionIter`], this returns zero-copy [`Guard::GuardedRef`]
+/// values that remain protected independently of the range iterator.
 ///
 /// # Example
 ///
@@ -667,12 +781,6 @@ where
     collection: &'a C,
     current_node: Option<*mut C::Node>,
     range: R,
-    done: bool,
-    /// False until the first in-range element is yielded: the start-node
-    /// resolution may conservatively begin at the collection's first node (see
-    /// `new`), so `next()` filters the start bound until it lands in range —
-    /// sorted order makes the filter dead weight afterwards.
-    started: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -684,91 +792,108 @@ where
 {
     /// Create a new range iterator.
     pub fn new(collection: &'a C, range: R) -> Self {
-        let guard = C::Guard::pin();
+        let guard = collection.guard().pin();
 
         // SAFETY: guard pinned above and stored in Self for the iterator's lifetime.
-        // All internal calls below are protected by this guard.
-        let start_node = unsafe {
-            // Find the starting node based on the range's start bound
-            match range.start_bound() {
-                Bound::Included(start_key) => {
-                    // Find first node >= start_key
-                    // Try exact match first
-                    let pos = collection.find_from_internal(None, start_key, true);
-                    match pos {
-                        Some(p) => p.node(),
-                        None => {
-                            // No exact match, find insertion position and take next node
-                            match collection.find_from_internal(None, start_key, false) {
-                                Some(p) => {
-                                    if let Some(node) = p.node() {
-                                        // Position points to predecessor, get next node
-                                        collection.next_node_internal(node)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                // No predecessor POSITION at all: the start key
-                                // precedes every element (SkipTrie returns None
-                                // here — a below-minimum `range(start..)` used to
-                                // yield an EMPTY range; SortedList panicked on the
-                                // sentinel key read instead), or the
-                                // predecessor was transiently deleted. Start from
-                                // the first node; `next()`'s start-bound filter
-                                // discards anything below the bound.
-                                None => collection.first_node_internal(),
-                            }
-                        }
-                    }
-                }
-                Bound::Excluded(start_key) => {
-                    // Find first node > start_key
-                    // First try to find exact match
-                    let pos = collection.find_from_internal(None, start_key, true);
-                    match pos {
-                        Some(p) => {
-                            // Found exact match, skip to next
-                            if let Some(node) = p.node() {
-                                collection.next_node_internal(node)
-                            } else {
-                                None
-                            }
-                        }
-                        None => {
-                            // No exact match, find insertion position and take next node
-                            match collection.find_from_internal(None, start_key, false) {
-                                Some(p) => {
-                                    if let Some(node) = p.node() {
-                                        collection.next_node_internal(node)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                // See the Included arm: no predecessor position ⇒
-                                // start from the first node, filtered in `next()`.
-                                None => collection.first_node_internal(),
-                            }
-                        }
-                    }
-                }
-                Bound::Unbounded => collection.first_node_internal(),
-            }
-        };
+        let start_node = unsafe { first_at_bound(collection, range.start_bound()) };
 
         Self {
             _guard: guard,
             collection,
             current_node: start_node,
             range,
-            done: false,
-            started: false,
             _phantom: PhantomData,
         }
     }
 
-    /// Refresh the range iterator's read guard without ending the traversal.
-    pub fn repin(&mut self) {
-        C::Guard::repin(&mut self._guard);
+    fn clear_if_past_end(&mut self) {
+        if let Some(node) = self.current_node {
+            // SAFETY: `self._guard` protects `node` until `repin_cursor` unpins.
+            if !(Bound::Unbounded, self.range.end_bound()).contains(unsafe { (*node).key() }) {
+                self.current_node = None;
+            }
+        }
+    }
+
+    /// Refresh the read guard and seek back to the next pending key using a
+    /// caller-provided key extractor, as in [`SortedCollectionIter::repin_with`].
+    /// If the cached cursor already lies beyond the upper bound, it is cleared
+    /// before invoking `make_search_key` (so the extractor is never called on an
+    /// out-of-range element, while the guard is still refreshed). The upper
+    /// bound still applies after the lookup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `make_search_key` returns a value that does not compare
+    /// [`Ordering::Equal`](core::cmp::Ordering::Equal) to the pending element
+    /// under `Ord`.
+    pub fn repin_with<F>(&mut self, make_search_key: F)
+    where
+        F: FnOnce(&T) -> T,
+    {
+        self.clear_if_past_end();
+        // SAFETY: the range iterator's guard protects its pending element.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                |pending| {
+                    let extracted = make_search_key(pending);
+                    assert_eq!(
+                        extracted.cmp(pending),
+                        core::cmp::Ordering::Equal,
+                        "repin_with extractor must return a key comparing equal (under Ord) to the pending element"
+                    );
+                    extracted
+                },
+            )
+        };
+    }
+
+    /// Refresh the read guard and seek back to the next pending key, as in
+    /// [`SortedCollectionIter::repin`]. The upper bound still applies after the lookup.
+    pub fn repin(&mut self)
+    where
+        T: Clone,
+    {
+        self.clear_if_past_end();
+        // SAFETY: the range iterator's guard protects its pending element;
+        // `Clone` preserves the key without a redundant `Ord` comparison.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                Clone::clone,
+            )
+        };
+    }
+}
+
+impl<'a, K, V, C, R> SortedCollectionRange<'a, MapEntry<K, V>, C, R>
+where
+    C: SortedCollection<MapEntry<K, V>>,
+    K: Ord + Clone,
+    R: RangeBounds<MapEntry<K, V>>,
+{
+    /// Refresh the read guard on a `MapEntry<K, V>` range iterator by cloning
+    /// only the key `K` (avoids allocating or cloning `V`; any heap allocation
+    /// depends on `K::clone`). Iteration is weakly consistent with the same
+    /// node-visibility semantics as [`SortedCollectionIter::repin_key`].
+    pub fn repin_key(&mut self) {
+        self.clear_if_past_end();
+        // SAFETY: the range iterator's guard protects its pending element;
+        // `MapEntry` orders solely by key, so cloning `K` preserves `Ord`
+        // equality without a redundant comparison.
+        unsafe {
+            repin_cursor(
+                self.collection,
+                &mut self._guard,
+                &mut self.current_node,
+                |entry| MapEntry::search_key(entry.key().clone()),
+            )
+        };
     }
 }
 
@@ -778,66 +903,29 @@ where
     T: Eq + Ord + 'a,
     R: RangeBounds<T>,
 {
-    type Item = CollectionRef<'a, T>;
+    type Item = <C::Guard as Guard>::GuardedRef<'a, T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
+        let node = self.current_node?;
 
-        loop {
-            let node = self.current_node?;
+        // SAFETY: the lookup or traversal that produced `node` ran under the
+        // current pin. `_guard` prevents reclamation through traversal and
+        // overlaps the independent guard created by `make_ref` for every returned
+        // item, so an item remains valid after this range iterator is dropped.
+        unsafe {
+            let key = (*node).key();
 
-            // SAFETY: `node` is a valid pointer returned by `first_node_internal` or
-            // `next_node_internal`. The `_guard: ReadGuard` prevents reclamation while
-            // the guard is held, and `&'a C` ensures the collection outlives the iterator.
-            // `next_node_internal` is safe to call because the guard is held.
-            unsafe {
-                let key = (*node).key();
-
-                // Check if we've exceeded the end bound
-                match self.range.end_bound() {
-                    Bound::Included(end) => {
-                        if key > end {
-                            self.done = true;
-                            return None;
-                        }
-                    }
-                    Bound::Excluded(end) => {
-                        if key >= end {
-                            self.done = true;
-                            return None;
-                        }
-                    }
-                    Bound::Unbounded => {}
-                }
-
-                // Start-bound filter, live only until the first yield: the start
-                // node may conservatively be the collection's FIRST node when no
-                // predecessor position existed (below-minimum start, or a
-                // transiently deleted predecessor). Sorted order means once one
-                // element is in range, all later ones are too.
-                if !self.started {
-                    let below = match self.range.start_bound() {
-                        Bound::Included(start) => key < start,
-                        Bound::Excluded(start) => key <= start,
-                        Bound::Unbounded => false,
-                    };
-                    if below {
-                        // SAFETY: guard is held by iterator.
-                        self.current_node = self.collection.next_node_internal(node);
-                        continue;
-                    }
-                    self.started = true;
-                }
-
-                // Advance to next node
-                // SAFETY: guard is held by iterator.
-                self.current_node = self.collection.next_node_internal(node);
-
-                // Return current item
-                return Some(CollectionRef::new(key));
+            if !(Bound::Unbounded, self.range.end_bound()).contains(key) {
+                self.current_node = None;
+                return None;
             }
+
+            // Advance to next node
+            // SAFETY: guard is held by iterator.
+            self.current_node = self.collection.next_node_internal(node);
+
+            // Return current item with protection independent of this iterator.
+            Some(self.collection.guard().make_ref(key as *const T))
         }
     }
 }

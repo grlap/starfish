@@ -69,7 +69,8 @@ fn epoch_bump_and_catchup() {
         assert!(Epoch::bump_epoch());
 
         // Global is now 2. Reactor's local_epoch is still 1 (hasn't pinned).
-        // Second bump should fail: min_local_epoch (1) < global (2).
+        // Second bump should fail: this reactor still observes epoch 1 while
+        // the global epoch is 2.
         assert!(!Epoch::bump_epoch());
 
         // Pin to observe the new epoch and catch up.
@@ -97,18 +98,15 @@ fn epoch_deferred_delete_small_type() {
 
         // Deferred delete of a small type (1 byte) — should not corrupt memory.
         // EpochAlloc guarantees at least 16 bytes, so the intrusive node fits.
-        // u8 has no Drop impl, so drop_in_place is a no-op (but we call it
-        // for correctness to model proper usage).
+        // u8 is Copy (no Drop glue), so no destructor needs to run before deferred_delete.
         let ptr = Box::into_raw(Box::new(42u8));
         unsafe {
-            std::ptr::drop_in_place(ptr);
             Epoch::deferred_delete(ptr);
         }
 
-        // Deferred delete of a larger type.
+        // Deferred delete of a larger Copy type (no Drop glue).
         let ptr = Box::into_raw(Box::new([0u64; 4]));
         unsafe {
-            std::ptr::drop_in_place(ptr);
             Epoch::deferred_delete(ptr);
         }
 
@@ -131,7 +129,6 @@ fn epoch_reclamation_after_two_advances() {
         let guard = Epoch::pin();
         let ptr = Box::into_raw(Box::new(123u64));
         unsafe {
-            std::ptr::drop_in_place(ptr);
             Epoch::deferred_delete(ptr);
         }
         drop(guard);
@@ -331,6 +328,33 @@ fn nested_epoch_guard_repin_does_not_advance_local_epoch() {
         assert_eq!(previous_epoch, 1);
         assert_eq!(outer.epoch_index(), 2);
         assert_eq!(Epoch::local_epoch(), 2);
+    });
+
+    coordinator.join_all().unwrap();
+    result.unwrap_result();
+}
+
+#[test]
+fn formerly_nested_guard_catches_up_after_original_outer_guard_drops() {
+    let mut coordinator = Coordinator::new();
+    coordinator.register_initializer(Epoch::new());
+
+    coordinator.initialize(1);
+
+    let result = coordinator.reactor_instance(0).spawn_external(async {
+        let outer = Epoch::pin();
+        let mut inner = Epoch::pin();
+
+        assert!(Epoch::bump_epoch());
+        assert_eq!(inner.repin(), 1);
+        assert_eq!(inner.epoch_index(), 2);
+        assert_eq!(Epoch::local_epoch(), 1);
+
+        drop(outer);
+
+        assert_eq!(inner.repin(), 2);
+        assert_eq!(Epoch::local_epoch(), 2);
+        assert!(Epoch::bump_epoch());
     });
 
     coordinator.join_all().unwrap();

@@ -58,11 +58,13 @@ class H3InteropServerProtocol(QuicConnectionProtocol):
         if state is None:
             return
 
+        opaque = [(name, value) for name, value in state["headers"] if name == b"x-opaque"]
         self._http.send_headers(
             stream_id,
             [
                 (b":status", b"200"),
                 (b"content-type", b"text/plain"),
+                *opaque,
             ],
             end_stream=not self._response_body,
         )
@@ -123,8 +125,32 @@ async def run(args: argparse.Namespace):
         ),
     )
 
-    with open(args.ready_file, "w", encoding="utf-8") as ready_file:
-        ready_file.write("ready\n")
+    # aioquic 1.2.0 exposes the datagram transport on the returned server.
+    # Report the socket's actual address so callers can request port 0 without
+    # a reserve-and-release race.
+    transport = getattr(server, "_transport", None)
+    if transport is None:
+        message = (
+            "aioquic 1.2.0 compatibility error: returned server has no "
+            "_transport attribute needed to report bind(0) readiness"
+        )
+        print(message, file=sys.stderr, flush=True)
+        raise RuntimeError(message)
+    bound_addr = transport.get_extra_info("sockname")
+    if not isinstance(bound_addr, tuple) or len(bound_addr) < 2:
+        message = f"aioquic 1.2.0 returned invalid UDP sockname: {bound_addr!r}"
+        print(message, file=sys.stderr, flush=True)
+        raise RuntimeError(message)
+    ready_file_tmp = f"{args.ready_file}.tmp-{os.getpid()}"
+    try:
+        with open(ready_file_tmp, "w", encoding="utf-8") as ready_file:
+            ready_file.write(f"{bound_addr[0]}:{bound_addr[1]}\n")
+        os.replace(ready_file_tmp, args.ready_file)
+    finally:
+        try:
+            os.unlink(ready_file_tmp)
+        except FileNotFoundError:
+            pass
 
     try:
         request = await asyncio.wait_for(request_done, timeout=10.0)

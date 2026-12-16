@@ -4,11 +4,19 @@ use starfish_core::common_tests::sorted_collection_core_tests::*;
 use starfish_core::data_structures::SkipList;
 use starfish_core::data_structures::SkipTrie;
 use starfish_core::data_structures::SortedCollection;
+use starfish_core::data_structures::SortedCollectionRange;
 use starfish_core::data_structures::SortedList;
 
 type DeferredSortedList = SortedList<i32, DeferredGuard>;
 type DeferredSkipList = SkipList<i32, DeferredGuard>;
 type DeferredSkipTrie = SkipTrie<i32, DeferredGuard>;
+
+#[test]
+fn public_range_iterator_type_is_nameable() {
+    let collection = DeferredSortedList::default();
+    let range: SortedCollectionRange<'_, i32, DeferredSortedList, _> = collection.range(10..=20);
+    assert_eq!(range.count(), 0);
+}
 
 // ============================================================================
 // Tests that take a collection reference

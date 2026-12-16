@@ -4,6 +4,9 @@ Cargo.lock
 .vs
 .vscode
 
+# Linked checkouts have their own index and ignore rules.
+/.worktrees/
+
 # Stray compiled binaries
 lifetime_named
 1.txt
@@ -11,3 +14,6 @@ lifetime_named
 
 # Async file I/O test artifacts (io_file_test.rs)
 buffer.temp*
+
+# Machine-local Claude Code permissions
+.claude/settings.local.json

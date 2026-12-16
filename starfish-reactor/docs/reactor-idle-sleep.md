@@ -1,6 +1,7 @@
 # Reactor Idle Sleep Design
 
-**Bug:** former trackers #5 (busy-spin when idle) and #59 (busy-spin while I/O is in flight or timers not yet due) — both removed from `bugs.md` 2026-06-12 when the fix landed on the last platform
+**History:** idle busy-spinning, both with no work and while waiting for I/O or future timers,
+was eliminated on the last platform on 2026-06-12.
 
 **Problem:** When no futures, no I/O, and no delayed futures are pending, the reactor loop spins at 100% CPU with no backoff or parking.
 
@@ -10,29 +11,31 @@
 
 ---
 
-## ⚠ As-built correction (2026-06-13): the `sleeping` flag is NOT "purely an optimization"
+## ⚠ As-built correction: the `sleeping` flag is NOT "purely an optimization"
 
-The design body below repeatedly states the reactor-level `sleeping` flag is
-"purely an optimization" and that `Release`/`Acquire` ordering suffices.
-**That holds for the I/O-completion path only** — the kernel wait
+The reactor-level `sleeping` flag is optional for the I/O-completion path only: the kernel wait
 (`io_uring_enter` / `kevent` / `GetQueuedCompletionStatusEx`) observes
-already-arrived completions atomically, so no flag is needed there. It is
-**WRONG for the external-futures queue path that actually shipped**:
+already-arrived completions atomically. It is **load-bearing for the remote-message queue path**:
 
-- Sender: `external_futures.push(work)` → **`fence(SeqCst)`** → `if sleeping { wake() }`
+- Sender: `remote_messages.push(work)` → **`fence(SeqCst)`** → `if sleeping { wake() }`
 - Sleeper: `sleeping.store(true)` → **`fence(SeqCst)`** → re-check queue → block
 
 That is a store-buffering (Dekker) pattern; plain `Release`/`Acquire` permits
 the classic lost wakeup (sleeper misses the push AND sender misses the flag),
-the same hazard as tracked lock bug #77. The paired `SeqCst` fences are
+the same hazard tracked by issue `w-8c6542da65ed`. The paired `SeqCst` fences are
 **load-bearing for correctness**, not an optimization — do not weaken them on
-the strength of the body prose. See `reactor.rs` `run()` and
-`enqueue_external_future_runtime` for the as-built code.
+the strength of the kernel-I/O argument. See the `[MPSC_SLEEP_HANDSHAKE]` sites in
+`ReactorRemote::finish_enqueue`, `Reactor::run`, and the mirrored Loom model in
+`starfish-core::data_structures::queue::mpsc`.
 
-As-built vs. design body, also: the Windows backend uses a **per-reactor**
-`IoCompletionPort` (not the `Arc<IoCompletionPort>` the body sketches), and
-`wake()` reaches the port through the reactor rather than a separate
-`waker()` handle.
+As-built vs. design body, also: each backend now exposes an independently
+owned `IOWaker` handle. `ReactorRemote` owns that handle together with the
+thread-safe external queue and shutdown state; external scheduling never
+borrows the thread-confined `IOManager` or `Reactor`. The awake fast path reads
+only the atomic `sleeping` flag. When a wake is actually required, the remote
+briefly locks the optional `Arc<dyn IOWaker>` before issuing the syscall; making
+the handle optional lets terminal shutdown release the OS fd/handle even while
+an inert remote handle remains reference-counted.
 
 ---
 
@@ -41,7 +44,7 @@ As-built vs. design body, also: the Windows backend uses a **per-reactor**
 ```
 reactor loop:
     check timeouts
-    check external_futures (SegQueue)
+    check remote_messages (segmented MPSC consumer)
     check io completions (IOManager::completed_io)
     check delayed_futures (BinaryHeap)
     check active_futures (VecDeque)
@@ -83,14 +86,15 @@ If **any** poller finds work during `try_enter_interrupt_mode()`, the entire sle
 
 ### 1. Cross-Reactor Wakeup (external futures)
 
-When core A enqueues a future onto core B's `SegQueue`, core B needs to wake up.
+When core A publishes a message through core B's segmented MPSC producer, core B needs to wake
+up and drain it through the unique consumer.
 
 **Current path:**
 ```rust
-// reactor.rs:474
-pub(crate) fn enqueue_external_feature_runtime(&self, future_runtime: FutureRuntime) {
-    self.external_futures.push(future_runtime);
-    // nothing wakes the reactor
+fn finish_enqueue(&self, permit: RemoteEnqueuePermit<'_>) {
+    drop(permit);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    self.wake_if_sleeping();
 }
 ```
 
@@ -127,13 +131,14 @@ Sleep (reactor thread):
 
     for each entry:
         if entry.completion_key == WAKEUP_KEY && entry.overlapped == null:
-            // cross-reactor wake or shutdown — check external_futures
+            // cross-reactor wake or shutdown — check remote_messages
         else:
             // real IO completion — process directly (no SegQueue)
 
 Cross-reactor wake (sender thread):
-    external_futures.push(future_runtime);
-    if sleeping.load(Acquire) {
+    remote_messages.push(message);
+    fence(SeqCst);
+    if sleeping.load(Relaxed) {
         PostQueuedCompletionStatus(iocp, 0, WAKEUP_KEY, null)
     }
 
@@ -235,7 +240,7 @@ Cross-reactor wake:
 pub(crate) trait IOManager: Any {
     // existing
     fn has_active_io(&self) -> bool;
-    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOWaitFuture)>;
+    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOOperationFuture)>;
     fn register_io_wait(&mut self, ...) -> Result<(), io::Error>;
     fn cancel_io_wait(&mut self, ...) -> Result<(), io::Error>;
     fn as_any(&mut self) -> &mut dyn Any;
@@ -262,7 +267,7 @@ wake_flag: Arc<AtomicBool>,  // or platform-specific waker
 if option_future_runtime.is_none() {
     if self.is_in_shutdown.load(Ordering::Acquire)
         && !self.io_manager.has_active_io()
-        && self.external_futures.is_empty()
+        && self.remote_messages.is_empty()
         && self.delayed_futures.is_empty()
     {
         should_run = false;
@@ -274,8 +279,7 @@ if option_future_runtime.is_none() {
 
     // Phase 2: Compute sleep timeout from delayed_futures
     let timeout = self.delayed_futures.peek()
-        .map(|d| d.activate_system_time.duration_since(SystemTime::now()).ok())
-        .flatten();
+        .map(|d| d.activate_at.saturating_duration_since(Instant::now()));
 
     // Phase 3: Block in IOManager (waits for IO or cross-reactor wake)
     self.io_manager.wait_for_io(timeout);
@@ -289,25 +293,30 @@ if option_future_runtime.is_none() {
 ### External Enqueue Wakeup
 
 ```rust
-pub(crate) fn enqueue_external_future_runtime(&self, future_runtime: FutureRuntime) {
-    self.external_futures.push(future_runtime);
-    self.io_manager.wake();  // wake sleeping reactor
+pub(crate) fn enqueue_external_future(&self, factory: RemoteFutureFactory) {
+    self.enqueue_remote_message(RemoteMessage::Spawn(factory));
 }
 ```
+
+`enqueue_remote_message` acquires a shutdown/publisher permit, pushes through the segmented MPSC
+producer, and calls `finish_enqueue`. That method drops the permit, executes the sender-side
+SeqCst fence, then checks the Relaxed `sleeping` flag and wakes through the independent
+`IOWaker` handle when necessary.
 
 ### Coordinator join_all Wakeup
 
 ```rust
 pub fn join_all(&mut self) -> Result<(), ...> {
-    for reactor in &self.reactors {
-        reactor.set_is_in_shutdown_flag(true);
-        reactor.io_manager.wake();  // ensure reactor exits sleep to see shutdown
+    for remote in self.shared.reactors() {
+        remote.set_is_in_shutdown_flag(true);
     }
     // ...
 }
 ```
 
-Note: `wake()` on IOManager needs to be callable from outside the reactor thread. This means it either needs a `&self` method using interior mutability, or we extract the wake handle into a separate `Send + Sync` object (like `Arc<WakeHandle>`).
+The implementation uses the separate `Send + Sync` wake-handle design:
+`IOManager::waker()` clones an independently owned backend handle into
+`ReactorRemote`.
 
 ---
 
@@ -341,10 +350,10 @@ impl CompletionPortIOManager {
 }
 
 impl IOManager for CompletionPortIOManager {
-    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOWaitFuture)> {
+    fn completed_io(&mut self) -> Option<(FutureRuntime, *const IOOperationFuture)> {
         // Non-blocking: call get_many_queued with timeout=0
         // Filter out WAKEUP_KEY sentinels
-        // Process real completions via OVERLAPPED -> IOWaitFuture (same as today)
+        // Process real completions via OVERLAPPED -> IOOperationFuture (same as today)
     }
 
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> WaitResult {
@@ -505,7 +514,8 @@ impl IOManager for KqueueIOManager {
 
 ## Memory Barrier Concern
 
-There is a potential race between the reactor checking `external_futures.is_empty()` and going to sleep, vs another thread pushing to the queue and calling `wake()`:
+There is a potential race between the reactor checking `remote_messages.is_empty()` and going to
+sleep, vs another thread pushing to the queue and calling `wake()`:
 
 ```
 Reactor thread:              Sender thread:
@@ -515,22 +525,22 @@ Reactor thread:              Sender thread:
   sleep()                      // missed wakeup
 ```
 
-Seastar solves this with `membarrier()` syscall. A simpler approach for us:
+The implementation closes this store-buffering race with paired SeqCst fences:
 
 1. Use `AtomicBool sleeping` flag on the reactor.
-2. Reactor: set `sleeping = true` (Release), then re-check all queues. If still empty, sleep.
-3. Sender: push to queue, then check `sleeping` (Acquire). If true, call `wake()`.
+2. Reactor: set `sleeping = true` (Relaxed), execute a SeqCst fence, then re-check the remote
+   queue. If it is still empty, sleep.
+3. Sender: publish to the segmented MPSC queue, execute a SeqCst fence, then check `sleeping`
+   (Relaxed). If true, call `wake()`.
 4. Either the reactor sees the item (and skips sleep), or the sender sees `sleeping=true` (and wakes).
 
 ```rust
 // Reactor idle path:
-self.sleeping.store(true, Ordering::Release);
+self.sleeping.store(true, Ordering::Relaxed);
+std::sync::atomic::fence(Ordering::SeqCst);
 
 // Re-check after setting flag (prevents lost wakeup)
-if !self.external_futures.is_empty()
-    || self.io_manager.has_active_io()
-    || !self.delayed_futures.is_empty()
-{
+if !self.remote_messages.is_empty() || shutdown_exit_ready {
     self.sleeping.store(false, Ordering::Relaxed);
     continue;
 }
@@ -539,19 +549,33 @@ self.io_manager.wait_for_io(timeout);
 self.sleeping.store(false, Ordering::Relaxed);
 
 // Sender path:
-self.external_futures.push(future_runtime);
-if self.sleeping.load(Ordering::Acquire) {
-    self.io_manager.wake();
+self.remote_messages.push(message);
+std::sync::atomic::fence(Ordering::SeqCst);
+if self.sleeping.load(Ordering::Relaxed) {
+    self.wake_if_sleeping();
 }
 ```
 
-This is safe because `SegQueue::push` uses atomic operations internally, and the `Release/Acquire` on `sleeping` establishes the necessary happens-before relationship.
+The queue's state-only `try_pop_published()` returns a value or `None`, where `None` deliberately
+means only "no published head," not "empty." After publishing `sleeping = true` and executing its
+fence, the owner follows `None` with structural `is_empty()`. A truly empty snapshot uses the ordinary
+unbounded sender/wake handshake. A visible reservation requests a 50-microsecond kernel recheck,
+because the state probe may have raced with publication before that sender observed the sleeping
+flag. Linux and macOS can pass that sub-millisecond timeout to their kernel wait; Windows IOCP
+clamps finite waits to at least one millisecond and may observe the coarser system timer granularity.
+The exact interleaving is pinned by the `[MPSC_SLEEP_HANDSHAKE]` Loom model in `mpsc.rs`; keep that
+model and both same-tagged `reactor.rs` sites synchronized.
 
-**Note on io_uring and IOCP:** On Linux, `io_uring_enter` atomically checks for pending CQEs as part of entering the wait state. On Windows, `GetQueuedCompletionStatusEx` similarly atomically dequeues completions. Both prevent lost wakeups at the kernel level — the `sleeping` flag is purely an optimization to avoid redundant `write(eventfd)` / `PostQueuedCompletionStatus` syscalls (~200-500ns each) from senders when the reactor is already awake.
+**Note on io_uring and IOCP:** On Linux, `io_uring_enter` atomically checks for pending CQEs as
+part of entering the wait state. On Windows, `GetQueuedCompletionStatusEx` similarly atomically
+dequeues completions. Both prevent lost I/O-completion wakeups at the kernel level. The
+`sleeping` flag avoids redundant `write(eventfd)` / `PostQueuedCompletionStatus` syscalls there,
+but remains necessary for the separate remote-message queue handshake.
 
 On macOS (kqueue), `kevent()` is also atomic with respect to registered events, but `EVFILT_USER` wakeups from cross-reactor senders go through a separate `kevent()` call. The `sleeping` flag prevents redundant wakeup syscalls on this path as well.
 
-In summary: the `sleeping` flag is an optimization on all three platforms — not needed for correctness, but avoids ~200-500ns per redundant wakeup syscall under high cross-reactor traffic.
+In summary: the flag is an optimization for kernel I/O completions and a correctness mechanism
+for remote messages. The SeqCst fences are therefore load-bearing on all three platforms.
 
 ---
 

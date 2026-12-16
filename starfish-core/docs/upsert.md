@@ -136,7 +136,7 @@ fn upsert(&self, key: T) {
 ## Implementation order
 
 1. **SortedList** — simplest, single-level linked list, easiest to verify
-2. **SkipList** — map (`MapEntry`): try insert, else value-CAS the value (no node unlinking); set: insert-or-noop
+2. **SkipList** — map (`MapEntry`): try insert, else value-CAS the value (no node unlinking); map (`Pair`): try insert, else forward-splice node replacement via `update_internal`; set: insert-or-noop
 3. **SkipTrie** — if needed
 
 ## Testing

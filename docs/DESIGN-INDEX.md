@@ -6,32 +6,46 @@
 
 | Doc | Crate | Status | Category | Key Files |
 |-----|-------|--------|----------|-----------|
-| [Raft Consensus Protocol](../raft.md) | starfish-raft (proposed) | NOT IMPLEMENTED | Design | — |
-| [SkipTree: Cache-Conscious Skip List](proposal-skiptree.md) | core (proposed) | NOT IMPLEMENTED | Design | — |
-| [Epoch Domains](../starfish-epoch/docs/epoch-domains.md) | epoch | NOT IMPLEMENTED | Design | `epoch.rs`, `lib.rs` |
-| [MVCC via Flatten Skip List](../starfish-storage/docs/mvcc-skiplist.md) | storage | NOT IMPLEMENTED | Design | `skip_list.rs`, `guard/mod.rs` |
+| [Starfish Design](DESIGN.md) | workspace | IMPLEMENTED | Design | `starfish-reactor/src/coordinator.rs`, `starfish-epoch/src/epoch.rs`, `starfish-core/src/guard/mod.rs` |
+| [starfish-core — Design](../starfish-core/docs/DESIGN.md) | core | IMPLEMENTED | Design | `src/data_structures/`, `src/guard/mod.rs`, `src/common_tests/` |
+| [starfish-crossbeam — Design](../starfish-crossbeam/docs/DESIGN.md) | crossbeam | IMPLEMENTED | Design | `src/epoch_guard.rs`, `src/lib.rs` |
+| [starfish-db — Design](../starfish-db/docs/DESIGN.md) | db | NOT IMPLEMENTED | Design | `src/lib.rs`, `README.md` |
+| [starfish-epoch — Design](../starfish-epoch/docs/DESIGN.md) | epoch | IN PROGRESS | Design | `src/domain.rs`, `src/domain_guard.rs`, `src/deferred.rs`, `src/destruction.rs`, `src/token.rs`, `src/registry.rs`, `src/epoch.rs`, `src/epoch_alloc.rs` |
+| [Epoch Domains](../starfish-epoch/docs/epoch-domains.md) | epoch | IN PROGRESS | Design | `epoch.rs`, `domain.rs`, `domain_guard.rs`, `registry.rs`, `token.rs`, `destruction.rs`, `deferred.rs`, `lib.rs` |
+| [starfish-http — Design](../starfish-http/docs/DESIGN.md) | http | IMPLEMENTED | Design | `src/h1/`, `src/h3/`, `src/client.rs`, `src/pool.rs`, `src/content_coding.rs` |
+| [starfish-quic — Design](../starfish-quic/docs/DESIGN.md) | quic | IMPLEMENTED | Design | `src/connection.rs`, `src/deadline.rs`, `src/stream.rs`, `src/stream_send.rs`, `src/packet/`, `src/frame/`, `src/transport/`, `src/recovery/`, `src/crypto/`, `src/server.rs` |
+| [starfish-reactor — Design](../starfish-reactor/docs/DESIGN.md) | reactor | IMPLEMENTED | Design | `src/reactor.rs`, `src/coordinator.rs`, `src/cooperative_synchronization/`, `src/cooperative_io/io_manager.rs`, `src/cooperative_io/io_{linux,macos,windows}/` |
 | [Reactor Idle Sleep](../starfish-reactor/docs/reactor-idle-sleep.md) | reactor | IMPLEMENTED | Feature Design | `reactor.rs` |
-| [Iterators and Range Queries](../starfish-core/docs/iterators-and-range-queries.md) | core | PARTIAL | Feature Design | `iterable_collection.rs` |
+| [starfish-storage — Design](../starfish-storage/docs/DESIGN.md) | storage | IN PROGRESS | Design | `src/mvcc.rs`, `docs/mvcc-skiplist.md`, `docs/VERIFICATION.md`, `tests/mvcc_v2/main.rs`, `tests/version_index/main.rs` |
+| [Hybrid row and column storage](../starfish-storage/docs/hybrid-row-column-store.md) | storage | NOT IMPLEMENTED | Design | `docs/mvcc-skiplist.md`, `docs/DESIGN.md` |
+| [MVCC via Flatten Skip List](../starfish-storage/docs/mvcc-skiplist.md) | storage | IN PROGRESS | Design | `starfish-storage/src/mvcc.rs`, `starfish-storage/tests/version_index/contract.rs`, `starfish-core/src/data_structures/pair.rs`, `starfish-core/src/data_structures/sorted/skip_list.rs` |
+| [Starfish streaming design](../starfish-streaming/docs/DESIGN.md) | streaming | NOT IMPLEMENTED | Design | `src/lib.rs`, `README.md` |
+| [starfish-tls — Design](../starfish-tls/docs/DESIGN.md) | tls | IMPLEMENTED | Design | `src/lib.rs`, `src/tls_client.rs`, `src/tls_server.rs` |
+| [Cooperative collections on one reactor](../starfish-core/docs/cooperative-collections.md) | core | NOT IMPLEMENTED | Feature Design | `src/data_structures/mod.rs`, `src/guard/mod.rs` |
+| [Iterators and Range Queries](../starfish-core/docs/iterators-and-range-queries.md) | core | SUPERSEDED | Feature Design | `sorted_collection.rs` |
+| [MPSC Segmented Queue](../starfish-core/docs/mpsc-segmented-queue.md) | core | IMPLEMENTED | Feature Design | `src/data_structures/queue/mod.rs`, `src/data_structures/queue/mpsc.rs`, `benches/mpsc_comparison.rs`, `starfish-reactor/src/reactor.rs` |
 | [Upsert for Sorted Collections](../starfish-core/docs/upsert.md) | core | NOT IMPLEMENTED | Feature Design | `sorted_collection.rs` |
 | [SkipTrie Performance Analysis](../starfish-core/docs/skip_trie.md) | core | IMPLEMENTED | Analysis | `skip_trie.rs`, `prefix_table.rs` |
-
-## Bug Trackers
-
-| File | Crate | Open | Resolved |
-|------|-------|------|----------|
-| [starfish-reactor/docs/bugs.md](../starfish-reactor/docs/bugs.md) | reactor | 40 | 0 |
-| [starfish-quic/docs/bugs.md](../starfish-quic/docs/bugs.md) | quic | 2 | 73 |
-| [starfish-tls/docs/bugs.md](../starfish-tls/docs/bugs.md) | tls | 11 | 4 |
-| [starfish-epoch/docs/bugs.md](../starfish-epoch/docs/bugs.md) | epoch | 0 | 1 |
-| [starfish-core/docs/bugs.md](../starfish-core/docs/bugs.md) | core | 31 | 2 |
-| [starfish-crossbeam/docs/bugs.md](../starfish-crossbeam/docs/bugs.md) | crossbeam | 0 | 1 |
-| [starfish-storage/docs/bugs.md](../starfish-storage/docs/bugs.md) | storage | 0 | 1 |
-| [starfish-http/docs/bugs.md](../starfish-http/docs/bugs.md) | http | 0 | 50 |
+| [Raft Consensus Protocol](proposal/raft.md) | starfish-raft (proposed) | NOT IMPLEMENTED | Design | — |
+| [SkipTree: Cache-Conscious Skip List](proposal/proposal-skiptree.md) | core (proposed) | NOT IMPLEMENTED | Design | — |
+| [Lock-Free Sorted List with Safe Backlinks (`DEL_NEXT` Protocol)](proposal/proposal-sorted-list-backlinks.md) | core (proposed) | NOT IMPLEMENTED | Design | `sorted_list.rs`, `marked_ptr_3bit.rs` |
 
 ## Reference Documents
 
 | Doc | Crate | Category |
 |-----|-------|----------|
+| [Starfish Verification Strategy](VERIFICATION.md) | workspace | Reference |
+| [starfish-core — Verification](../starfish-core/docs/VERIFICATION.md) | core | Reference |
+| [Rust-Analyzer MCP Setup](../starfish-core/docs/eng.md) | (tooling) | Reference |
+| [starfish-crossbeam — Verification](../starfish-crossbeam/docs/VERIFICATION.md) | crossbeam | Reference |
 | [Benchmark Comparison](../starfish-crossbeam/docs/benchmarks.md) | crossbeam | Benchmark |
 | [Profiling Guide](../starfish-crossbeam/docs/profile.md) | crossbeam | Reference |
-| [Rust-Analyzer MCP Setup](../starfish-core/docs/eng.md) | (tooling) | Reference |
+| [starfish-db — Verification](../starfish-db/docs/VERIFICATION.md) | db | Reference |
+| [starfish-epoch — Verification](../starfish-epoch/docs/VERIFICATION.md) | epoch | Reference |
+| [starfish-http — Verification](../starfish-http/docs/VERIFICATION.md) | http | Reference |
+| [HTTP/1.1 client and server guide](../starfish-http/docs/http1.md) | http | Reference |
+| [HTTP/3 loopback benchmarks](../starfish-http/docs/benchmarks.md) | http | Benchmark |
+| [starfish-quic — Verification](../starfish-quic/docs/VERIFICATION.md) | quic | Reference |
+| [starfish-reactor — Verification](../starfish-reactor/docs/VERIFICATION.md) | reactor | Reference |
+| [starfish-storage — Verification](../starfish-storage/docs/VERIFICATION.md) | storage | Reference |
+| [starfish-tls — Verification](../starfish-tls/docs/VERIFICATION.md) | tls | Reference |

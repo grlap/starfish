@@ -31,6 +31,8 @@ pub struct Cubic {
     k: f64,
     /// Start time of the current congestion epoch.
     epoch_start: Option<Instant>,
+    /// Fractional byte growth retained across congestion-avoidance ACKs.
+    congestion_avoidance_credit: f64,
     /// Time of the last congestion event.
     congestion_recovery_start: Option<Instant>,
     /// MSS in bytes.
@@ -52,6 +54,7 @@ impl Cubic {
             w_max: 0.0,
             k: 0.0,
             epoch_start: None,
+            congestion_avoidance_credit: 0.0,
             congestion_recovery_start: None,
             mss: 1200,
         }
@@ -72,6 +75,7 @@ impl Cubic {
 
         self.congestion_recovery_start = Some(now);
         self.epoch_start = None;
+        self.congestion_avoidance_credit = 0.0;
 
         let cwnd_mss = self.cwnd as f64 / self.mss as f64;
 
@@ -118,7 +122,7 @@ impl CongestionController for Cubic {
 
         if self.cwnd < self.ssthresh {
             // Slow start
-            self.cwnd += bytes;
+            self.cwnd = self.cwnd.saturating_add(bytes);
             return;
         }
 
@@ -130,14 +134,24 @@ impl CongestionController for Cubic {
         let w_cubic = self.w_cubic(t);
         let w_cubic_bytes = (w_cubic * self.mss as f64).max(0.0) as usize;
 
-        if w_cubic_bytes > self.cwnd {
+        let numerator = if w_cubic_bytes > self.cwnd {
             // Cubic is above current window — grow towards it
-            let increment = ((w_cubic_bytes - self.cwnd) * bytes) / self.cwnd;
-            self.cwnd += increment.max(1);
+            (w_cubic_bytes - self.cwnd) as u128 * bytes as u128
         } else {
             // TCP-friendly region: grow like standard Reno
-            self.cwnd += (self.mss * bytes) / self.cwnd;
-        }
+            self.mss as u128 * bytes as u128
+        };
+        debug_assert!(self.cwnd > 0, "congestion window must remain non-zero");
+        let denominator = self.cwnd.max(1) as u128;
+        let whole_increment = numerator / denominator;
+        let fractional_increment = (numerator % denominator) as f64 / denominator as f64;
+        self.congestion_avoidance_credit += fractional_increment;
+        let credit_increment = self.congestion_avoidance_credit.floor();
+        self.congestion_avoidance_credit -= credit_increment;
+        let increment = whole_increment
+            .saturating_add(credit_increment as u128)
+            .min(usize::MAX as u128) as usize;
+        self.cwnd = self.cwnd.saturating_add(increment);
     }
 
     fn on_loss(&mut self, bytes: usize, sent_time: Instant, now: Instant) {
@@ -158,6 +172,7 @@ impl CongestionController for Cubic {
         self.cwnd = MINIMUM_WINDOW;
         self.ssthresh = MINIMUM_WINDOW;
         self.epoch_start = None;
+        self.congestion_avoidance_credit = 0.0;
         self.w_max = 0.0;
         self.k = 0.0;
     }
@@ -196,6 +211,23 @@ mod tests {
         let ack_time = now + rtt;
         cc.on_ack(1200, rtt, now, ack_time);
         assert_eq!(cc.window(), INITIAL_WINDOW + 1200);
+    }
+
+    #[test]
+    fn slow_start_growth_saturates_instead_of_overflowing() {
+        let mut cc = Cubic::new();
+        let now = Instant::now();
+        cc.ssthresh = usize::MAX;
+        cc.bytes_in_flight = usize::MAX;
+
+        cc.on_ack(
+            usize::MAX,
+            Duration::from_millis(1),
+            now,
+            now + Duration::from_millis(1),
+        );
+
+        assert_eq!(cc.window(), usize::MAX);
     }
 
     #[test]
@@ -331,6 +363,45 @@ mod tests {
         two_mss.on_ack(2_400, Duration::from_millis(50), now, ack_time);
 
         assert!(two_mss.window() > one_mss.window());
+    }
+
+    #[test]
+    fn cubic_increment_saturates_instead_of_overflowing() {
+        let now = Instant::now();
+        let mut cc = Cubic::new();
+        cc.cwnd = 2;
+        cc.ssthresh = 1;
+        cc.epoch_start = Some(now);
+        cc.w_max = f64::MAX;
+
+        cc.on_ack(
+            usize::MAX,
+            Duration::from_millis(1),
+            now,
+            now + Duration::from_secs(1),
+        );
+
+        assert_eq!(cc.window(), usize::MAX);
+    }
+
+    #[test]
+    fn congestion_avoidance_accumulates_fractional_growth_without_per_ack_creep() {
+        let now = Instant::now();
+        let mut cc = Cubic::new();
+        cc.cwnd = 2_400;
+        cc.ssthresh = 0;
+        cc.epoch_start = Some(now);
+        cc.w_max = 0.0;
+        cc.k = 0.0;
+        cc.bytes_in_flight = 2;
+        let previous_window = cc.window();
+
+        cc.on_ack(1, Duration::from_millis(1), now, now);
+        assert_eq!(cc.window(), previous_window);
+
+        cc.on_ack(1, Duration::from_millis(1), now, now);
+
+        assert_eq!(cc.window(), previous_window + 1);
     }
 
     #[test]

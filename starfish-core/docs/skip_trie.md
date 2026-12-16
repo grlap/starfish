@@ -50,12 +50,13 @@ User operation
 
 ## Implementation Status
 
-### Fixed Bugs
+### Correctness fixes
 
-- **BUG-3**: insert_node/remove_node used plain `store` instead of CAS for trie pointer updates.
-  Fixed with CAS loops (insert) and single CAS (remove).
-- **BUG-4**: key_to_hash used DefaultHasher (non-order-preserving). Fixed with `KeyBits` trait
-  providing order-preserving bit encoding. Uses bottom-bits masking: `bits & ((1 << key_bits) - 1)`.
+- `insert_node`/`remove_node` formerly used plain `store` instead of CAS for trie pointer
+  updates. They now use CAS loops for insertion and a single CAS for removal.
+- `key_to_hash` formerly used `DefaultHasher`, which is not order-preserving. `KeyBits` now
+  provides order-preserving bit encoding and uses bottom-bits masking:
+  `bits & ((1 << key_bits) - 1)`.
 
 
 ## Benchmark Results (M2, after all optimizations)
